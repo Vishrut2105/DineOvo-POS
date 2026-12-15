@@ -247,3 +247,18 @@ test('bills group into one row per business day, newest first', () => {
 test('grouping ignores rows with no timestamp instead of inventing a day', () => {
   assert.deepEqual(groupByBusinessDay([billRow({ id: 'z', order_items: items(10) })]), []);
 });
+
+test('a reopened pending or done order with newly added items ignores stale grand_total', () => {
+  const reopenedWithExtraItem = {
+    id: 'reopened',
+    status: 'pending',
+    order_items: items(200, 100), // live subtotal 300 -> +5% = 315
+    grand_total: 210, // stale pre-reopen settled total
+    taxable_value: 200,
+    paid_cash: 210,
+  };
+  const row = billRow(reopenedWithExtraItem, 5);
+  assert.equal(row.finalAmount, 315);
+  assert.equal(row.subtotal, 300);
+  assert.equal(row.isEstimate, true);
+});

@@ -5,7 +5,8 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('LOCAL_API_KEY', ipcRenderer.sendSync('get-api-key-sync'));
 
 contextBridge.exposeInMainWorld('electronAPI', {
-  printSilent: (htmlContent) => ipcRenderer.send('print-silent', htmlContent),
+  printSilent: (htmlContent, options = {}) => ipcRenderer.invoke('print-silent', { htmlContent, ...options }),
+  getPrinters: () => ipcRenderer.invoke('get-printers'),
   
   // Auto Updater
   //

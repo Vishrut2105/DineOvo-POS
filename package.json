@@ -1,7 +1,7 @@
 {
   "name": "dineovo-pos",
   "private": true,
-  "version": "1.0.44",
+  "version": "1.0.47",
   "type": "module",
   "main": "electron/main.js",
   "scripts": {
@@ -10,7 +10,7 @@
     "lint": "eslint .",
     "test": "node --test \"src/**/*.test.js\"",
     "preview": "vite preview",
-    "electron:dev": "concurrently \"vite\" \"wait-on tcp:5173 && cross-env NODE_ENV=development electron .\"",
+    "electron:dev": "concurrently \"vite\" \"wait-on tcp:5173 && node scripts/electron-dev.mjs\"",
     "electron:build": "vite build && electron-builder",
     "release": "node scripts/publish-release.mjs"
   },

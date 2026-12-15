@@ -22,6 +22,37 @@ function escapeHtml(value) {
   }[c]));
 }
 
+// Print via Electron IPC with configured deviceName (fallback to Windows default) and surface
+// any failure to the user instead of failing silently.
+async function sendHtmlToPrinter(htmlContent) {
+  if (window.electronAPI?.printSilent) {
+    const deviceName = localStorage.getItem('dineovo_printer_name') || '';
+    try {
+      const result = await window.electronAPI.printSilent(htmlContent, { deviceName });
+      if (result && result.success === false) {
+        toast.error(`Print failed: ${result.failureReason || 'Check printer connection and Settings > Print & Receipts'}`);
+      }
+      return;
+    } catch (err) {
+      toast.error(`Print error: ${err?.message || 'Unable to reach printer'}`);
+      return;
+    }
+  }
+
+  // Browser fallback when running outside Electron
+  const iframe = document.createElement('iframe');
+  iframe.style.display = 'none';
+  document.body.appendChild(iframe);
+  iframe.contentWindow.document.open();
+  iframe.contentWindow.document.write(htmlContent);
+  iframe.contentWindow.document.close();
+  iframe.contentWindow.focus();
+  iframe.contentWindow.print();
+  setTimeout(() => {
+    if (iframe.parentNode) document.body.removeChild(iframe);
+  }, 15000);
+}
+
 // Stable render order for an order's line items. The local SQLite mirror and Supabase
 // return rows in different (and, after an UPDATE, changing) physical orders — without a
 // deterministic sort, ticking an item's "prepared" checkbox made the list jump around.
@@ -341,10 +372,24 @@ export default function Orders({ orders, requests = [], menuItems, inventory = [
     if (hasError) {
       toast.error('Some orders failed to merge. Please check the list.');
     } else {
+      const updates = {};
+      if (targetOrder.status === 'done' && sourceOrders.some(s => s.status === 'pending')) {
+        updates.status = 'pending';
+      }
+      if (targetOrder.grand_total != null || targetOrder.taxable_value != null) {
+        updates.grand_total = null;
+        updates.taxable_value = null;
+        updates.cgst_amount = 0;
+        updates.sgst_amount = 0;
+        updates.round_off = 0;
+      }
+      if (Object.keys(updates).length > 0) {
+        await supabase.from('orders').update(updates).eq('id', targetOrder.id);
+      }
       toast.success(`Merged ${sourceOrders.length} order(s) into #${targetOrder.id.split('-')[0].toUpperCase()}`);
     }
     
-    fetchOrders();
+    refreshVisibleOrders();
     setSelectedOrdersForMerge([]);
     setIsMultiMergeModalOpen(false);
   };
@@ -466,6 +511,14 @@ export default function Orders({ orders, requests = [], menuItems, inventory = [
               )}
             </AnimatePresence>
           </div>
+
+          <button
+            onClick={() => refreshVisibleOrders()}
+            className="flex items-center justify-center w-10 h-10 rounded-xl transition-all border shadow-sm bg-brand-card text-brand-text/60 border-brand-glass-border hover:text-brand-text hover:border-brand-primary/50 hover:bg-brand-secondary/30 active:scale-95 shrink-0"
+            title="Refresh Orders"
+          >
+            <RefreshCw size={18} className={isLoading ? "animate-spin text-brand-primary" : ""} />
+          </button>
 
           <button 
             className="bg-brand-primary hover:bg-brand-accent text-white px-4 py-2.5 rounded-xl text-sm font-bold flex items-center gap-2 transition-colors shadow-lg shadow-brand-primary/20 shrink-0"
@@ -861,6 +914,11 @@ const OrderCard = React.memo(function OrderCard({ order, index, menuItemsMap, re
   // `from` and the real status wins again, so no effect is needed to clear this.
   const [statusOverride, setStatusOverride] = useState(null);
   const [isChangingStatus, setIsChangingStatus] = useState(false);
+  useEffect(() => {
+    if (statusOverride && order.status !== statusOverride.from) {
+      setStatusOverride(null);
+    }
+  }, [order.status, statusOverride]);
   const status = statusOverride && order.status === statusOverride.from
     ? statusOverride.to
     : order.status;
@@ -933,7 +991,24 @@ const OrderCard = React.memo(function OrderCard({ order, index, menuItemsMap, re
   const handleReopen = async () => {
     if (isChangingStatus) return;
     setIsChangingStatus(true);
-    const { error } = await supabase.from('orders').update({ status: 'pending' }).eq('id', order.id);
+    const reopenPayload = order.status === 'paid'
+      ? {
+          status: 'pending',
+          grand_total: null,
+          taxable_value: null,
+          cgst_amount: 0,
+          sgst_amount: 0,
+          round_off: 0,
+          discount_amount: 0,
+          discount_type: null,
+          discount_value: 0,
+          paid_cash: 0,
+          paid_upi: 0,
+          paid_card: 0,
+          tax_rate_percent: null
+        }
+      : { status: 'pending' };
+    const { error } = await supabase.from('orders').update(reopenPayload).eq('id', order.id);
     if (!error) {
       // Flip the card immediately. The refetch below reloads up to 7 days of orders with
       // every line item, which is what made reopening feel like it had hung for seconds.
@@ -1024,9 +1099,10 @@ const OrderCard = React.memo(function OrderCard({ order, index, menuItemsMap, re
   // so the kitchen and the customer were looking at two different figures for one order.
   // billRow reprints the stored breakdown for a settled bill and projects the same math
   // BillModal will apply for one still open. See src/lib/dayReport.js.
+  const taxRatePercent = getTaxRatePercent() ?? 0;
   const bill = useMemo(
-    () => billRow(order, getTaxRatePercent() ?? 0),
-    [order]
+    () => billRow(order, taxRatePercent),
+    [order, taxRatePercent]
   );
   const orderTotal = bill.finalAmount;
 
@@ -1085,7 +1161,7 @@ const OrderCard = React.memo(function OrderCard({ order, index, menuItemsMap, re
     refreshOrders();
   };
 
-  const handlePrintKOT = (batchFilter = null) => {
+  const handlePrintKOT = async (batchFilter = null) => {
     const shortId = order.order_number != null
       ? String(order.order_number).padStart(4, '0')
       : (parseInt(order.id.split('-')[0], 16) % 9000 + 1000).toLocaleString('en-US');
@@ -1095,13 +1171,14 @@ const OrderCard = React.memo(function OrderCard({ order, index, menuItemsMap, re
 
     const batchLabel = batchFilter ? ` (Added #${batchFilter})` : '';
 
-    // Load settings
+    // Load settings safely
     const defaultSettings = {
       print_business_name: 'CIELO cafe & resto',
       print_group_name: '(MIRA GROUP)',
     };
-    const savedSettings = JSON.parse(localStorage.getItem('print_settings') || '{}');
+    const savedSettings = readCache();
     const settings = { ...defaultSettings, ...savedSettings };
+    const orderCreatedDate = order.created_at ? new Date(order.created_at) : new Date();
 
     const htmlContent = `
       <html>
@@ -1121,7 +1198,7 @@ const OrderCard = React.memo(function OrderCard({ order, index, menuItemsMap, re
             </div>
             <div style="text-align: center; margin-bottom: 5px; line-height: 1.4;">
               <b>Table: ${escapeHtml(order.table_no)}</b><br/>
-              <b>Date: ${format(new Date(order.created_at), 'd/M/yy')}</b><br/>
+              <b>Date: ${format(orderCreatedDate, 'd/M/yy')}</b><br/>
               <b>Waiter: cielocaferestro</b><br/>
               <b>${escapeHtml(settings.print_group_name)}</b><br/>
               <b>Order Id: ${shortId}${batchLabel}</b>
@@ -1149,26 +1226,7 @@ const OrderCard = React.memo(function OrderCard({ order, index, menuItemsMap, re
       </html>
     `;
     
-    try {
-      if (window.electronAPI) {
-        window.electronAPI.printSilent(htmlContent);
-      } else {
-        throw new Error('electronAPI not available');
-      }
-    } catch (e) {
-      const iframe = document.createElement('iframe');
-      iframe.style.display = 'none';
-      document.body.appendChild(iframe);
-      
-      iframe.contentWindow.document.open();
-      iframe.contentWindow.document.write(htmlContent);
-      iframe.contentWindow.document.close();
-      
-      iframe.contentWindow.focus();
-      iframe.contentWindow.print();
-      
-      setTimeout(() => document.body.removeChild(iframe), 1000);
-    }
+    await sendHtmlToPrinter(htmlContent);
   };
 
   // Cap animation delay at 10 items to prevent UI jank with large lists
@@ -1618,30 +1676,53 @@ export function OrderModal({ order, menuItems, tables = [], onClose, onSave }) {
     return matchesSearch && matchesCategory;
   }), [menuItems, searchQuery, selectedCategory]);
 
-  const cartTotal = orderItems.filter(item => item.status !== 'cancelled').reduce((sum, item) => sum + (item.price * item.quantity), 0);
-  const discountAmount = usePoints ? Math.min(customerPoints, cartTotal) : 0;
+  const modalTaxRate = getTaxRatePercent() ?? 0;
+  const rawCartTotal = orderItems
+    .filter(item => item.status !== 'cancelled')
+    .reduce((sum, item) => sum + (Number(item.price || 0) * Number(item.quantity || 0)), 0);
+  const discountAmount = !isEdit && usePoints ? Math.min(customerPoints, rawCartTotal) : 0;
 
-  // Display-only estimate matching what the final Bill will charge (GST is exclusive, added
-  // on the discounted subtotal) — doesn't affect what's stored in order_items or loyalty
-  // points, both of which stay based on the pre-tax item total.
-  const taxRatePercentEstimate = parseFloat(JSON.parse(localStorage.getItem('print_settings') || '{}').tax_rate) || 0;
-  const taxableValueEstimate = cartTotal - discountAmount;
-  const cgstEstimate = taxableValueEstimate * (taxRatePercentEstimate / 2) / 100;
-  const sgstEstimate = cgstEstimate;
-  const finalTotal = taxableValueEstimate + cgstEstimate + sgstEstimate;
+  // Compute totals through the exact same shared engine used by OrderCard & BillModal so
+  // editing/adding items never shows a different total than the order card or printed bill.
+  const modalTotals = computeOrderTotals({
+    items: orderItems,
+    discountType: (!isEdit && usePoints) ? '₹' : (order?.discount_type || '%'),
+    discountValue: (!isEdit && usePoints) ? discountAmount : (order?.discount_value || 0),
+    taxRatePercent: modalTaxRate,
+  });
+  const cartTotal = modalTotals.subtotal;
+  const taxRatePercentEstimate = modalTotals.taxRatePercent;
+  const cgstEstimate = modalTotals.cgstAmount;
+  const sgstEstimate = modalTotals.sgstAmount;
+  const roundOffEstimate = modalTotals.roundOff;
+  const finalTotal = modalTotals.grandTotal;
 
   const handleAddItemToCart = (menuItem) => {
     setOrderItems(prev => {
-      const existingItem = prev.find(item => item.item_id === menuItem.id);
-      if (existingItem) {
-        return prev.map(item => item.item_id === menuItem.id ? { ...item, quantity: item.quantity + 1 } : item);
+      // Match only active (non-cancelled) items with the same unit price, and increment ONLY
+      // the single matched line by its unique id so merged multi-batch orders never double-increment.
+      let matchIdx = -1;
+      for (let i = prev.length - 1; i >= 0; i--) {
+        const it = prev[i];
+        if (it.status !== 'cancelled' && it.item_id === menuItem.id && Number(it.price) === Number(menuItem.price)) {
+          matchIdx = i;
+          break;
+        }
       }
+      if (matchIdx !== -1) {
+        const targetId = prev[matchIdx].id;
+        return prev.map(item => item.id === targetId ? { ...item, quantity: item.quantity + 1 } : item);
+      }
+      const currentMaxBatch = isEdit
+        ? prev.reduce((max, it) => Math.max(max, Number(it.batch) || 1), 1)
+        : 1;
       return [...prev, {
-        id: crypto.randomUUID(), 
+        id: crypto.randomUUID(),
         item_id: menuItem.id,
         quantity: 1,
         price: menuItem.price,
-        status: 'active'
+        status: 'pending',
+        batch: currentMaxBatch
       }];
     });
   };
@@ -1664,13 +1745,19 @@ export function OrderModal({ order, menuItems, tables = [], onClose, onSave }) {
 
     const finalName = customItemNotes ? `${customItemName} (${customItemNotes})` : customItemName;
     const price = parseFloat(customItemPrice);
-    setOrderItems(prev => [...prev, {
-      id: crypto.randomUUID(),
-      custom_name: finalName,
-      quantity: 1,
-      price,
-      status: 'active'
-    }]);
+    setOrderItems(prev => {
+      const currentMaxBatch = isEdit
+        ? prev.reduce((max, it) => Math.max(max, Number(it.batch) || 1), 1)
+        : 1;
+      return [...prev, {
+        id: crypto.randomUUID(),
+        custom_name: finalName,
+        quantity: 1,
+        price,
+        status: 'pending',
+        batch: currentMaxBatch
+      }];
+    });
 
     const alreadyOnMenu = menuItems.some(
       m => (m.name || '').trim().toLowerCase() === customItemName.trim().toLowerCase()
@@ -1780,7 +1867,12 @@ export function OrderModal({ order, menuItems, tables = [], onClose, onSave }) {
         await supabase.from('customers').update({ points: customerPoints - discountAmount }).eq('phone', mobileNo);
       }
       
-      await supabase.from('order_items').insert(itemsToInsert);
+      const { error: itemsError } = await supabase.from('order_items').insert(itemsToInsert);
+      if (itemsError) {
+        toast.error('Failed to save order items: ' + itemsError.message);
+        setIsSaving(false);
+        return;
+      }
     }
 
     if (typeof newOrderObj !== 'undefined' && newOrderObj && newOrderObj.status === 'merged') {
@@ -1997,6 +2089,12 @@ export function OrderModal({ order, menuItems, tables = [], onClose, onSave }) {
                       </div>
                     </>
                   )}
+                  {roundOffEstimate !== 0 && (
+                    <div className="flex justify-between items-center text-sm font-bold text-brand-text/70">
+                      <span>Round Off</span>
+                      <span>{roundOffEstimate > 0 ? '+' : ''}₹{roundOffEstimate.toFixed(2)}</span>
+                    </div>
+                  )}
                   <div className="flex justify-between items-center text-xl font-black text-brand-text mt-2 pt-2 border-t border-brand-glass-border">
                     <span>Total</span>
                     <span className="text-brand-primary">₹{finalTotal.toFixed(2)}</span>
@@ -2159,12 +2257,12 @@ export function BillModal({ order, menuItems, onClose, onMarkPaid, isMarkingPaid
     window.open(`https://wa.me/${phone}?text=${encodeURIComponent(msg)}`, '_blank');
   };
 
-  const handlePrint = () => {
+  const handlePrint = async () => {
     const shortId = order.order_number != null
       ? String(order.order_number).padStart(4, '0')
       : (parseInt(order.id.split('-')[0], 16) % 9000 + 1000).toLocaleString('en-US');
 
-    // Load settings
+    // Load settings safely
     const defaultSettings = {
       print_business_name: 'CIELO cafe & resto',
       print_group_name: '(MIRA GROUP)',
@@ -2175,7 +2273,7 @@ export function BillModal({ order, menuItems, onClose, onMarkPaid, isMarkingPaid
       print_footer_2: '\'Love our service? Leave us a quick<br/>review on google\'',
       print_logo_url: 'logo.png'
     };
-    const savedSettings = JSON.parse(localStorage.getItem('print_settings') || '{}');
+    const savedSettings = readCache();
     const settings = { ...defaultSettings, ...savedSettings };
     
     const logoSrc = settings.print_logo_url || 'logo.png';
@@ -2278,26 +2376,7 @@ export function BillModal({ order, menuItems, onClose, onMarkPaid, isMarkingPaid
       </html>
     `;
 
-    try {
-      if (window.electronAPI) {
-        window.electronAPI.printSilent(htmlContent);
-      } else {
-        throw new Error('electronAPI not available');
-      }
-    } catch (e) {
-      const iframe = document.createElement('iframe');
-      iframe.style.display = 'none';
-      document.body.appendChild(iframe);
-      
-      iframe.contentWindow.document.open();
-      iframe.contentWindow.document.write(htmlContent);
-      iframe.contentWindow.document.close();
-      
-      iframe.contentWindow.focus();
-      iframe.contentWindow.print();
-      
-      setTimeout(() => document.body.removeChild(iframe), 1000);
-    }
+    await sendHtmlToPrinter(htmlContent);
   };
 
   const handleClose = (e) => {
@@ -2336,7 +2415,7 @@ export function BillModal({ order, menuItems, onClose, onMarkPaid, isMarkingPaid
         <div className="p-6 bg-brand-secondary/10 space-y-4">
           <div className="flex justify-between items-center text-sm font-semibold">
             <span className="text-brand-text/60">Subtotal</span>
-            <span className="text-brand-text">₹{subtotal.toFixed(0)}</span>
+            <span className="text-brand-text">₹{subtotal.toFixed(2)}</span>
           </div>
           
           <div className="flex justify-between items-center">

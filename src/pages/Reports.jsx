@@ -29,8 +29,14 @@ export default function Reports() {
       .lt('created_at', range.toUtc);
 
     // Gross, via the shared helper, so this headline matches Dashboard/Revenue/Analytics.
+    // Exclude unpaid, zero-amount, or orders without their own generated invoice number.
     const rate = getTaxRatePercent() ?? 0;
-    const revenueOrders = (orderData || []).filter(isRevenueOrder);
+    const revenueOrders = (orderData || []).filter(o => 
+      isRevenueOrder(o) && 
+      o.status === 'paid' && 
+      o.invoice_number != null && 
+      orderRevenue(o, rate).gross > 0
+    );
     setRevenue(revenueOrders.reduce((sum, order) => sum + orderRevenue(order, rate).gross, 0));
     setNetRevenue(revenueOrders.reduce((sum, order) => sum + orderRevenue(order, rate).net, 0));
 
@@ -78,40 +84,53 @@ export default function Reports() {
         .gte('created_at', r.fromUtc)
         .lt('created_at', r.toUtc)
         .order('created_at', { ascending: false });
-      const rows = (data || [])
-        .filter(isRevenueOrder)
-        .map(o => {
-          // Gross — the amount the customer actually paid, GST and discount included.
-          const total = orderRevenue(o, getTaxRatePercent() ?? 0).gross;
-
-          // Payment method: match reference spreadsheet format ("Cash", "UPI / Online", or "Split: Cash ₹X + UPI / Online ₹Y")
-          let paymentMethod = o.payment_method || '-';
-          const splitParts = [];
-          if (Number(o.paid_cash) > 0) splitParts.push(`Cash ₹${Number(o.paid_cash).toFixed(2)}`);
-          if (Number(o.paid_upi) > 0) splitParts.push(`UPI / Online ₹${Number(o.paid_upi).toFixed(2)}`);
-          if (Number(o.paid_card) > 0) splitParts.push(`Card ₹${Number(o.paid_card).toFixed(2)}`);
-          if (splitParts.length > 1) {
-            paymentMethod = 'Split: ' + splitParts.join(' + ');
-          } else if (splitParts.length === 1) {
-            paymentMethod = splitParts[0].split(' ₹')[0];
-          }
-
-          const invoice = o.invoice_number ?? o.order_number ?? '';
-
-          return [
-            format(new Date(o.created_at), 'dd/MM/yyyy HH:mm'),
-            o.id,
-            o.customer_name || 'Walk-in',
-            o.table_no ? `T${o.table_no}` : '-',
-            o.status,
-            total,
-            paymentMethod,
-            invoice
-          ];
+      const rate = getTaxRatePercent() ?? 0;
+      // Only paid orders with their own generated invoice number and amount > 0
+      const validOrders = (data || [])
+        .filter(o => 
+          isRevenueOrder(o) && 
+          o.status === 'paid' && 
+          o.invoice_number != null && 
+          orderRevenue(o, rate).gross > 0
+        )
+        .sort((a, b) => {
+          const invA = Number(a.invoice_number) || 0;
+          const invB = Number(b.invoice_number) || 0;
+          if (invB !== invA) return invB - invA;
+          return new Date(b.created_at) - new Date(a.created_at);
         });
+
+      const rows = validOrders.map(o => {
+        // Gross — the amount the customer actually paid, GST and discount included.
+        const total = orderRevenue(o, getTaxRatePercent() ?? 0).gross;
+
+        // Payment method: match reference spreadsheet format ("Cash", "UPI / Online", or "Split: Cash ₹X + UPI / Online ₹Y")
+        let paymentMethod = o.payment_method || '-';
+        const splitParts = [];
+        if (Number(o.paid_cash) > 0) splitParts.push(`Cash ₹${Number(o.paid_cash).toFixed(2)}`);
+        if (Number(o.paid_upi) > 0) splitParts.push(`UPI / Online ₹${Number(o.paid_upi).toFixed(2)}`);
+        if (Number(o.paid_card) > 0) splitParts.push(`Card ₹${Number(o.paid_card).toFixed(2)}`);
+        if (splitParts.length > 1) {
+          paymentMethod = 'Split: ' + splitParts.join(' + ');
+        } else if (splitParts.length === 1) {
+          paymentMethod = splitParts[0].split(' ₹')[0];
+        }
+
+        const invoice = o.invoice_number != null ? o.invoice_number : '';
+
+        return [
+          format(new Date(o.created_at), 'dd/MM/yyyy HH:mm'),
+          o.customer_name || 'Walk-in',
+          o.table_no ? `T${o.table_no}` : '-',
+          o.status,
+          total,
+          paymentMethod,
+          invoice
+        ];
+      });
       return {
         filename: 'Revenue_Report',
-        headers: ['Date', 'Order ID', 'Customer', 'Table', 'Status', 'Amount', 'Payment Method', 'Invoice'],
+        headers: ['Date and Time', 'Customer Name', 'Table', 'Status', 'Amount', 'Payment Method', 'Invoice Number'],
         rows
       };
     },

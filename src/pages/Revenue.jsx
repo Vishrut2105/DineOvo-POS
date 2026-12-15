@@ -105,15 +105,19 @@ export default function Revenue() {
   // --- Metrics Calculation ---
   // `endDate` is exclusive and optional — the fixed cards pass only a start, the range
   // picker passes both bounds.
+  // Excludes unpaid, zero-amount, or orders without their own generated invoice number.
   const calculateRevenue = (startDate = null, endDate = null) => {
+    const rate = getTaxRatePercent() ?? 0;
     const filteredOrders = orders.filter(o => {
       if (!isRevenueOrder(o)) return false;
+      if (o.status !== 'paid' || o.invoice_number == null) return false;
       const t = new Date(o.created_at);
-      return (startDate === null || t >= startDate) && (endDate === null || t < endDate);
+      if (startDate !== null && t < startDate) return false;
+      if (endDate !== null && t >= endDate) return false;
+      const rev = orderRevenue(o, rate).gross;
+      return rev > 0;
     });
 
-    // Gross (what was actually collected, GST and discount included) via the shared helper.
-    const rate = getTaxRatePercent() ?? 0;
     return filteredOrders.reduce((sum, order) => sum + orderRevenue(order, rate).gross, 0);
   };
 
@@ -127,7 +131,7 @@ export default function Revenue() {
 
   // --- Bill-level rows (one per order) ---
   // Scoped to the picked range so this table always agrees with the "Selected Range" card
-  // above it. All the money math is src/lib/dayReport.js, shared with Analytics and the KDS.
+  // above it. Only counted if paid, non-zero amount, and has generated its own invoice number.
   const billRows = useMemo(() => {
     const rate = getTaxRatePercent() ?? 0;
     const from = new Date(range.fromUtc);
@@ -137,10 +141,15 @@ export default function Revenue() {
     return orders
       .filter(o => {
         if (!isRevenueOrder(o)) return false;
+        // Orders that are unpaid, zero amount, or without their own generated invoice number are not counted
+        if (o.status !== 'paid' || o.invoice_number == null) return false;
+        const total = orderRevenue(o, rate).gross;
+        if (total <= 0) return false;
         const t = new Date(o.created_at);
         return t >= from && t < to;
       })
       .map(o => billRow(o, rate))
+      .filter(r => r.finalAmount > 0)
       .filter(r => paymentFilter === 'All Payments' || r.paymentModes.includes(paymentFilter))
       .filter(r => {
         if (!q) return true;
@@ -176,10 +185,14 @@ export default function Revenue() {
       orders
         .filter(o => {
           if (!isRevenueOrder(o)) return false;
+          if (o.status !== 'paid' || o.invoice_number == null) return false;
+          const total = orderRevenue(o, rate).gross;
+          if (total <= 0) return false;
           const t = new Date(o.created_at);
           return t >= from && t < to;
         })
         .map(o => billRow(o, rate))
+        .filter(r => r.finalAmount > 0)
     );
   }, [orders, range.fromUtc, range.toUtc]);
 
@@ -260,22 +273,37 @@ export default function Revenue() {
   };
 
   const CSV_VIEWS = {
-    bills: () => ({
-      name: 'Revenue_Report',
-      // Columns match the reference spreadsheet exactly
-      headers: ['Date', 'Order ID', 'Customer', 'Table', 'Status', 'Amount', 'Payment Method', 'Invoice'],
-      // Sorted newest-first (same order as billRows); invoice number continues from last
-      rows: billRows.map(r => [
-        format(new Date(r.createdAt), 'dd/MM/yyyy HH:mm'),
-        r.id,
-        r.customerName ?? '',
-        r.tableNo ? `T${r.tableNo}` : '',
-        r.status,
-        r.finalAmount,
-        formatPaymentMethod(r),
-        r.invoiceNumber ?? r.orderNumber ?? '',
-      ]),
-    }),
+    bills: () => {
+      // Only paid orders with an amount > 0 and with their own generated invoice number
+      const validBills = billRows.filter(r => 
+        r.status === 'paid' && 
+        r.finalAmount > 0 && 
+        r.invoiceNumber != null
+      );
+
+      // Sort by invoice number descending (latest order first)
+      const sortedBills = [...validBills].sort((a, b) => {
+        const invA = Number(a.invoiceNumber) || 0;
+        const invB = Number(b.invoiceNumber) || 0;
+        if (invB !== invA) return invB - invA;
+        return new Date(b.createdAt) - new Date(a.createdAt);
+      });
+
+      return {
+        name: 'Revenue_Report',
+        // Exact requested columns: Date and Time, Customer Name, Table, Status, Amount, Payment Method, Invoice Number
+        headers: ['Date and Time', 'Customer Name', 'Table', 'Status', 'Amount', 'Payment Method', 'Invoice Number'],
+        rows: sortedBills.map(r => [
+          format(new Date(r.createdAt), 'dd/MM/yyyy HH:mm'),
+          r.customerName || 'Walk-in',
+          r.tableNo ? `T${r.tableNo}` : '',
+          r.status,
+          r.finalAmount,
+          formatPaymentMethod(r),
+          r.invoiceNumber != null ? r.invoiceNumber : '',
+        ]),
+      };
+    },
     days: () => ({
       name: 'day_wise',
       headers: ['Business Day', 'Bills', 'Subtotal', 'Discount', 'GST', 'Final Amount'],

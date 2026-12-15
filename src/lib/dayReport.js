@@ -64,8 +64,12 @@ export function billRow(order = {}, fallbackTaxRatePercent = 0) {
   const rate = Number(order.tax_rate_percent ?? fallbackTaxRatePercent) || 0;
 
   let subtotal, discountAmount, taxableValue, gstAmount, roundOff, finalAmount, isEstimate;
+  // Open/unpaid orders (`pending` or `done`) must always compute from their live
+  // `order_items` so adding/editing/merging items or reopening a previously-paid order
+  // never displays an outdated settled `grand_total`.
+  const isUnsettledStatus = order.status === 'pending' || order.status === 'done';
 
-  if (order.grand_total != null && Number(order.grand_total) > 0) {
+  if (!isUnsettledStatus && order.grand_total != null && Number(order.grand_total) > 0) {
     // Case 1 — reprint the stored bill exactly.
     discountAmount = round2(Number(order.discount_amount) || 0);
     taxableValue = round2(Number(order.taxable_value) || 0);
@@ -74,7 +78,7 @@ export function billRow(order = {}, fallbackTaxRatePercent = 0) {
     roundOff = round2(Number(order.round_off) || 0);
     finalAmount = round2(Number(order.grand_total));
     isEstimate = false;
-  } else if (collected > 0) {
+  } else if (!isUnsettledStatus && collected > 0) {
     // Case 2 — settled before the breakdown was persisted. Only the collected sum is known.
     finalAmount = collected;
     taxableValue = rate > 0 ? round2(finalAmount / (1 + rate / 100)) : finalAmount;
@@ -100,8 +104,8 @@ export function billRow(order = {}, fallbackTaxRatePercent = 0) {
     id: order.id,
     orderNumber: order.order_number ?? null,
     // Gap-free, assigned by trigger when the order is paid — see
-    // database_scripts/2026-09-12_invoice_number.sql. Falls back to order_number if not yet set.
-    invoiceNumber: order.invoice_number ?? order.order_number ?? null,
+    // database_scripts/2026-09-12_invoice_number.sql. Null for unpaid or cancelled orders.
+    invoiceNumber: order.invoice_number ?? null,
     createdAt: order.created_at,
     businessDay: order.created_at ? businessDayOf(order.created_at) : null,
     customerName: order.customer_name || null,

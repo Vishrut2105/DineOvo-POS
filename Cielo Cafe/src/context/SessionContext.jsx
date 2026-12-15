@@ -496,13 +496,12 @@ export function SessionProvider({ children }) {
 
     setIsSubmitting(true);
     const orderId = generateUUID();
-    const targetOrderId = mergeOrderId || orderId;
+    const isUuid = (val) => typeof val === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val);
 
-    try {
-      // Optimistic local update
-      const updatedOrderIds = session?.order_ids?.includes(targetOrderId)
+    const persistLocalOrder = (resolvedId, resolvedBatch, isMerge) => {
+      const updatedOrderIds = session?.order_ids?.includes(resolvedId)
         ? session.order_ids
-        : [...(session?.order_ids || []), targetOrderId];
+        : [...(session?.order_ids || []), resolvedId];
 
       saveSession({
         ...session,
@@ -510,12 +509,13 @@ export function SessionProvider({ children }) {
       });
 
       const raw = JSON.parse(localStorage.getItem('ember_orders_history') || '[]');
-      let localOrder;
+      const itemsWithBatch = cartDetails.items.map(it => ({ ...it, batch: resolvedBatch }));
+      let localOrder = null;
 
-      if (mergeOrderId) {
-        const existing = raw.find(o => o.id === mergeOrderId);
+      if (isMerge) {
+        const existing = raw.find(o => o.id === resolvedId);
         if (existing) {
-          existing.items = [...(existing.items || []), ...cartDetails.items];
+          existing.items = [...(existing.items || []), ...itemsWithBatch];
           existing.total = (existing.total || 0) + cartDetails.total;
           existing.status = 'pending';
           localOrder = existing;
@@ -524,11 +524,11 @@ export function SessionProvider({ children }) {
 
       if (!localOrder) {
         localOrder = {
-          id: orderId,
+          id: resolvedId,
           table_no: formattedTable,
           customer_name: name,
           phone,
-          items: cartDetails.items,
+          items: itemsWithBatch,
           total: cartDetails.total,
           status: 'pending',
           created_at: new Date().toISOString()
@@ -538,28 +538,76 @@ export function SessionProvider({ children }) {
 
       localStorage.setItem('ember_orders_history', JSON.stringify(raw.slice(0, 30)));
       refreshLocalOrders();
+    };
 
+    let targetOrderId = mergeOrderId || orderId;
+    let resolvedBatch = 1;
+    let didMerge = Boolean(mergeOrderId);
+
+    try {
       // Send to Supabase with 10s timeout guard
       try {
         const writePromise = (async () => {
-          if (mergeOrderId) {
-            const existingOrder = orders.find(o => o.id === mergeOrderId);
+          let resolvedMergeId = mergeOrderId;
+
+          // If user ordered again from Menu in the same session without tapping
+          // "Add More Items", check whether this table + phone already has an
+          // unpaid (pending or done) order today and merge into it atomically.
+          if (!resolvedMergeId && formattedTable && formattedTable !== 'Takeaway' && phone) {
+            const { data: targetRows, error: findErr } = await supabase.rpc('find_merge_target', {
+              p_mobile_no: phone,
+              p_table_no: formattedTable
+            });
+            if (!findErr && Array.isArray(targetRows) && targetRows.length > 0 && targetRows[0]?.order_id) {
+              resolvedMergeId = targetRows[0].order_id;
+            }
+          }
+
+          if (resolvedMergeId) {
+            didMerge = true;
+            targetOrderId = resolvedMergeId;
+
+            // Use the SECURITY DEFINER RPC so anon RLS cannot silently drop the
+            // UPDATE orders SET status = 'pending' when merging onto a 'done' order.
+            const rpcItems = cartDetails.items.map(item => ({
+              item_id: isUuid(item.id) ? item.id : null,
+              custom_name: item.name,
+              quantity: item.quantity,
+              price: item.price
+            }));
+
+            const { data: rpcBatch, error: rpcErr } = await supabase.rpc('merge_reorder', {
+              p_order_id: resolvedMergeId,
+              p_items: rpcItems,
+              p_notes: notes || null
+            });
+
+            if (!rpcErr) {
+              resolvedBatch = Number(rpcBatch) || 2;
+              return;
+            }
+
+            console.warn('merge_reorder RPC notice, falling back to direct insert:', rpcErr);
+
+            const raw = JSON.parse(localStorage.getItem('ember_orders_history') || '[]');
+            const existingOrder = raw.find(o => o.id === resolvedMergeId);
             const maxBatch = (existingOrder?.items || []).reduce((max, it) => Math.max(max, it.batch || 1), 1);
             const nextBatch = maxBatch + 1;
+            resolvedBatch = nextBatch;
 
-            const { error: updErr } = await supabase.from('orders').update({ status: 'pending' }).eq('id', mergeOrderId);
+            const { error: updErr } = await supabase.from('orders').update({ status: 'pending' }).eq('id', resolvedMergeId);
             if (updErr) console.warn('Update order status notice:', updErr);
 
             const itemsPayload = cartDetails.items.map(item => {
               const row = {
-                order_id: mergeOrderId,
+                order_id: resolvedMergeId,
                 custom_name: item.name,
                 quantity: item.quantity,
                 price: item.price,
-                status: 'active',
+                status: 'pending',
                 batch: nextBatch
               };
-              if (item.id && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(item.id)) {
+              if (isUuid(item.id)) {
                 row.item_id = item.id;
               }
               return row;
@@ -572,6 +620,10 @@ export function SessionProvider({ children }) {
             }
             if (insErr) throw insErr;
           } else {
+            didMerge = false;
+            targetOrderId = orderId;
+            resolvedBatch = 1;
+
             const orderPayload = {
               id: orderId,
               table_no: formattedTable,
@@ -590,10 +642,10 @@ export function SessionProvider({ children }) {
                 custom_name: item.name,
                 quantity: item.quantity,
                 price: item.price,
-                status: 'active',
+                status: 'pending',
                 batch: 1
               };
-              if (item.id && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(item.id)) {
+              if (isUuid(item.id)) {
                 row.item_id = item.id;
               }
               return row;
@@ -610,8 +662,10 @@ export function SessionProvider({ children }) {
 
         const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('Network timeout: order queued locally')), 10000));
         await Promise.race([writePromise, timeoutPromise]);
+        persistLocalOrder(targetOrderId, resolvedBatch, didMerge);
       } catch (cloudErr) {
         console.warn('Supabase order sync notice:', cloudErr);
+        persistLocalOrder(targetOrderId, resolvedBatch, didMerge);
       }
 
       clearCart();

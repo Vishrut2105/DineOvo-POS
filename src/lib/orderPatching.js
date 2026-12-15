@@ -80,7 +80,19 @@ export function patchOrderItem(orders = [], itemPayload, eventType = 'INSERT') {
       String(a.id).localeCompare(String(b.id))
     );
 
-    return { ...order, order_items: nextItems };
+    // A live item insertion onto an already-done order (e.g. customer reorder in the same
+    // session) must return the order card to 'pending' so staff see the new items immediately.
+    const shouldReopenToPending =
+      eventType === 'INSERT' &&
+      !exists &&
+      order.status === 'done' &&
+      itemPayload.status !== 'cancelled';
+
+    return {
+      ...order,
+      ...(shouldReopenToPending ? { status: 'pending' } : {}),
+      order_items: nextItems
+    };
   });
 }
 

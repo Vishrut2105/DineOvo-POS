@@ -146,6 +146,10 @@ function App() {
   // one on each hourly token refresh). Used to ignore Realtime events that arrive after
   // we've already signed out.
   const sessionRef = useRef(null);
+  const ordersRef = useRef([]);
+  useEffect(() => {
+    ordersRef.current = orders;
+  }, [orders]);
 
   // ─── Universal New Order Notification System ───
   const [orderNotifications, setOrderNotifications] = useState([]);
@@ -422,6 +426,22 @@ function App() {
                 }
                 return [newOrder, ...prev];
               });
+
+              // Re-fetch after 1.2s: customer mobile apps insert the `orders` row first and `order_items` second.
+              // This guarantees all line items are populated and rendered without delay.
+              setTimeout(async () => {
+                try {
+                  const { data: fullOrder } = await supabase
+                    .from('orders')
+                    .select(ORDER_COLUMNS)
+                    .eq('id', payload.new.id)
+                    .maybeSingle();
+                  if (fullOrder && (fullOrder.order_items?.length || 0) >= (newOrder.order_items?.length || 0)) {
+                    setOrders(prev => prev.map(o => o.id === fullOrder.id ? fullOrder : o));
+                  }
+                } catch { /* ignore */ }
+              }, 1200);
+
               return;
             }
           } catch (err) {
@@ -469,7 +489,27 @@ function App() {
         }
         // Patch new item into the parent order in state directly (0 egress)
         if (payload.new) {
-          setOrders(prev => patchOrderItem(prev, payload.new, 'INSERT'));
+          const parentOrder = ordersRef.current.find(o => o.id === payload.new.order_id);
+          if (parentOrder && parentOrder.status === 'done' && payload.new.status !== 'cancelled') {
+            // Ensure DB status moves back to 'pending' even if the customer client's direct
+            // anon UPDATE was blocked by RLS; `.eq('status', 'done')` keeps this idempotent.
+            supabase
+              .from('orders')
+              .update({ status: 'pending' })
+              .eq('id', payload.new.order_id)
+              .eq('status', 'done')
+              .then(({ error }) => {
+                if (error) console.warn('Failed to reopen done order on new item insert:', error);
+              });
+          }
+          setOrders(prev => {
+            const hasParent = prev.some(o => o.id === payload.new.order_id);
+            if (!hasParent) {
+              fetchOrdersDebounced();
+              return prev;
+            }
+            return patchOrderItem(prev, payload.new, 'INSERT');
+          });
         }
       })
       .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'order_items' }, (payload) => {
@@ -484,7 +524,14 @@ function App() {
           setOrders(prev => patchOrderItem(prev, payload.old, 'DELETE'));
         }
       })
-      .subscribe();
+      .subscribe((status, err) => {
+        if (status === 'SUBSCRIBED') {
+          console.log('[Realtime] orders_channel subscribed');
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+          console.warn(`[Realtime] orders_channel ${status}. Resyncing orders...`, err);
+          fetchOrders();
+        }
+      });
 
     const menuSubscription = supabase
       .channel('menu_channel')
@@ -645,6 +692,14 @@ function App() {
       if (!document.hidden) fetchLocalOrders();
     }, 5000);
 
+    // Periodic cloud poll every 10 seconds for recent / pending orders so that any customer mobile order
+    // is immediately caught and shown within seconds, even if WebSocket drops or reconnects.
+    const cloudPollInterval = setInterval(() => {
+      if (!document.hidden && sessionRef.current) {
+        fetchRecentCloudOrders();
+      }
+    }, 10000);
+
     // Cloud resync when window regains focus after being hidden > 5 minutes
     const handleVisibilityChange = () => {
       if (!document.hidden && Date.now() - lastSupabaseSyncRef.current > 300000) {
@@ -662,6 +717,7 @@ function App() {
     return () => {
       clearTimeout(fetchOrdersDebounceRef.current);
       clearInterval(localPollInterval);
+      clearInterval(cloudPollInterval);
       clearInterval(heartbeatInterval);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('online', handleOnline);
@@ -776,8 +832,11 @@ function App() {
       });
       if (!res.ok) return;
       const localOrders = await res.json();
-      if (Array.isArray(localOrders) && localOrders.length > 0) {
-        setOrders(prevOrders => mergeLocalAndCloudOrders(prevOrders, localOrders));
+      const unsyncedLocal = Array.isArray(localOrders)
+        ? localOrders.filter(o => o.synced === 0)
+        : [];
+      if (unsyncedLocal.length > 0) {
+        setOrders(prevOrders => mergeLocalAndCloudOrders(prevOrders, unsyncedLocal));
       }
     } catch {
       // Local server down or offline, silent fail
@@ -823,6 +882,46 @@ function App() {
     clearTimeout(fetchOrdersDebounceRef.current);
     fetchOrdersDebounceRef.current = setTimeout(fetchOrders, 2500);
   }, [fetchOrders]);
+
+  // Lightweight cloud sync for recent/today's orders:
+  // Runs periodically to guarantee customer orders placed on mobile phones appear within seconds
+  // without any delays and without ever needing an app restart.
+  const fetchRecentCloudOrders = useCallback(async () => {
+    try {
+      const recentWindow = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+      const { data, error } = await supabase
+        .from('orders')
+        .select(ORDER_COLUMNS)
+        .gte('created_at', recentWindow)
+        .order('created_at', { ascending: false });
+
+      if (!error && data && data.length > 0) {
+        setOrders(prev => {
+          let hasDiff = false;
+          const map = new Map(prev.map(o => [o.id, o]));
+          for (const order of data) {
+            const cur = map.get(order.id);
+            if (!cur) {
+              map.set(order.id, order);
+              hasDiff = true;
+            } else if (
+              cur.status !== order.status ||
+              (cur.order_items?.length || 0) !== (order.order_items?.length || 0) ||
+              cur.grand_total !== order.grand_total ||
+              cur.invoice_number !== order.invoice_number
+            ) {
+              map.set(order.id, order);
+              hasDiff = true;
+            }
+          }
+          if (!hasDiff) return prev;
+          return Array.from(map.values()).sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+        });
+      }
+    } catch {
+      // Offline or network blip — silent fail
+    }
+  }, []);
 
   const fetchRequests = useCallback(async () => {
     const sevenDaysAgo = subDays(new Date(), 7).toISOString();

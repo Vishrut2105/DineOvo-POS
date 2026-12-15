@@ -96,3 +96,13 @@ test('lost revenue counts the whole order when cancelled, else only cancelled li
   };
   assert.equal(orderLostRevenue(partial), 80);
 });
+
+test('reopened done order with stale paid_cash recomputes revenue from live items', () => {
+  const r = orderRevenue({
+    status: 'done',
+    order_items: items(200, 100),
+    paid_cash: 210,
+    grand_total: 210,
+  }, 5);
+  assert.equal(r.gross, 315);
+});

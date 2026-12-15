@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Store, Receipt, Bell, Shield, Save, Map, AlertTriangle, X, CreditCard, Smartphone, Trash2, RefreshCw } from 'lucide-react';
+import { Store, Receipt, Bell, Shield, Save, Map, AlertTriangle, X, CreditCard, Smartphone, Trash2, RefreshCw, Printer } from 'lucide-react';
 import toast from 'react-hot-toast';
 import FloorPlanBuilder from '../components/FloorPlanBuilder';
 import { supabase } from '../lib/supabase';
@@ -57,6 +57,77 @@ export default function Settings({ tables, refreshTables, daysLeft = 30, expiryD
   });
   const [logoFile, setLogoFile] = useState(null);
   const [isUploadingLogo, setIsUploadingLogo] = useState(false);
+
+  // Per-terminal thermal printer pinning (stored locally so terminal A never overwrites terminal B)
+  const [installedPrinters, setInstalledPrinters] = useState([]);
+  const [selectedPrinter, setSelectedPrinter] = useState(() => localStorage.getItem('dineovo_printer_name') || '');
+  const [isTestingPrint, setIsTestingPrint] = useState(false);
+
+  const loadPrinters = async () => {
+    if (!window.electronAPI?.getPrinters) return;
+    const list = await window.electronAPI.getPrinters();
+    setInstalledPrinters(Array.isArray(list) ? list : []);
+  };
+
+  useEffect(() => {
+    if (activeTab !== 'PrintReceipts' || !window.electronAPI?.getPrinters) return;
+    let active = true;
+    window.electronAPI.getPrinters().then((list) => {
+      if (active && Array.isArray(list)) setInstalledPrinters(list);
+    });
+    return () => { active = false; };
+  }, [activeTab]);
+
+  const handlePrinterChange = (printerName) => {
+    setSelectedPrinter(printerName);
+    if (printerName) {
+      localStorage.setItem('dineovo_printer_name', printerName);
+    } else {
+      localStorage.removeItem('dineovo_printer_name');
+    }
+  };
+
+  const handleTestPrint = async () => {
+    if (!window.electronAPI?.printSilent) {
+      toast.error('Silent printing requires the DineOvo POS desktop app.');
+      return;
+    }
+    setIsTestingPrint(true);
+    try {
+      const safeName = String(printSettings.print_business_name || 'DineOvo POS').replace(/[&<>"']/g, (c) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }[c]));
+      const testHtml = `
+        <html>
+          <head>
+            <style>
+              @page { margin: 0; size: 58mm auto; }
+              body { margin: 0; padding: 0; font-family: Arial, sans-serif; font-size: 11px; color: black; background: white; width: 58mm; }
+              .bill-container { width: 58mm; padding: 0 12mm 0 2mm; box-sizing: border-box; text-align: center; }
+            </style>
+          </head>
+          <body>
+            <div class="bill-container">
+              <b>${safeName}</b><br/>
+              <span>Printer Test OK</span><br/>
+              <span>${new Date().toLocaleString()}</span>
+              <div style="height: 20mm;"></div>
+            </div>
+          </body>
+        </html>
+      `;
+      const result = await window.electronAPI.printSilent(testHtml, { deviceName: selectedPrinter });
+      if (result && result.success === false) {
+        toast.error(`Test print failed: ${result.failureReason || 'Check printer connection'}`);
+      } else {
+        toast.success(`Test receipt sent to ${selectedPrinter || 'System Default Printer'}`);
+      }
+    } catch (err) {
+      toast.error(`Test print error: ${err?.message || 'Unknown error'}`);
+    } finally {
+      setIsTestingPrint(false);
+    }
+  };
 
   // Low-stock toast alerts (App.jsx) are gated by this — a per-device display preference,
   // so it lives in localStorage rather than the shared app_settings table.
@@ -450,6 +521,46 @@ export default function Settings({ tables, refreshTables, daysLeft = 30, expiryD
              <motion.div initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }} className="flex flex-col gap-6">
                <div className="flex justify-between items-center border-b border-brand-glass-border pb-4 mb-2">
                  <h2 className="text-xl font-bold text-brand-text">Receipt Configuration</h2>
+               </div>
+
+               {/* Thermal Printer Pinning (This Terminal) */}
+               <div className="bg-brand-bg/60 border border-brand-glass-border rounded-2xl p-4 flex flex-col md:flex-row md:items-end gap-4">
+                 <div className="flex-1">
+                   <label className="flex items-center gap-2 text-xs font-bold text-brand-text/60 uppercase tracking-widest mb-2">
+                     <Printer size={14} className="text-brand-primary" /> Thermal Printer (This Computer)
+                   </label>
+                   <select
+                     value={selectedPrinter}
+                     onChange={(e) => handlePrinterChange(e.target.value)}
+                     className="w-full bg-brand-card border border-brand-glass-border rounded-xl px-4 py-3 text-brand-text focus:outline-none focus:border-brand-primary/50 font-medium"
+                   >
+                     <option value="">System Default Printer (Windows Default)</option>
+                     {installedPrinters.map(p => (
+                       <option key={p.name} value={p.name}>{p.displayName || p.name}</option>
+                     ))}
+                   </select>
+                   <p className="text-[11px] text-brand-text/50 mt-1.5">
+                     Pin your 58mm thermal printer here so Windows switching default to PDF never breaks KOT or Bill printing.
+                   </p>
+                 </div>
+                 <div className="flex gap-2 shrink-0">
+                   <button
+                     type="button"
+                     onClick={loadPrinters}
+                     className="px-3.5 py-3 bg-brand-secondary/40 hover:bg-brand-secondary border border-brand-glass-border rounded-xl font-bold text-xs text-brand-text flex items-center gap-1.5 transition-colors"
+                     title="Refresh printer list"
+                   >
+                     <RefreshCw size={14} /> Refresh
+                   </button>
+                   <button
+                     type="button"
+                     disabled={isTestingPrint}
+                     onClick={handleTestPrint}
+                     className="px-4 py-3 bg-brand-primary/15 hover:bg-brand-primary/25 border border-brand-primary/30 rounded-xl font-bold text-xs text-brand-primary flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                   >
+                     <Printer size={14} /> {isTestingPrint ? 'Printing...' : 'Test Print'}
+                   </button>
+                 </div>
                </div>
                
                <div className="grid grid-cols-1 md:grid-cols-2 gap-6">

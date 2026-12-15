@@ -58,3 +58,34 @@ test('patchOrderItem handles INSERT and UPDATE correctly', () => {
   assert.equal(deleted[0].order_items[0].id, 'item-1');
 });
 
+test('patchOrderItem reopens done order to pending when a new item is inserted, but not paid orders', () => {
+  const doneOrders = [
+    {
+      id: 'ord-done',
+      status: 'done',
+      order_items: [{ id: 'item-1', order_id: 'ord-done', custom_name: 'Coffee', batch: 1, status: 'pending' }]
+    },
+    {
+      id: 'ord-paid',
+      status: 'paid',
+      order_items: [{ id: 'item-2', order_id: 'ord-paid', custom_name: 'Tea', batch: 1, status: 'pending' }]
+    }
+  ];
+
+  const afterDoneInsert = patchOrderItem(
+    doneOrders,
+    { id: 'item-3', order_id: 'ord-done', custom_name: 'Brownie', batch: 2, status: 'pending' },
+    'INSERT'
+  );
+  assert.equal(afterDoneInsert[0].status, 'pending');
+  assert.equal(afterDoneInsert[0].order_items.length, 2);
+
+  // Paid order must never flip back to pending
+  const afterPaidCheck = patchOrderItem(
+    afterDoneInsert,
+    { id: 'item-4', order_id: 'ord-paid', custom_name: 'Cookie', batch: 2, status: 'pending' },
+    'INSERT'
+  );
+  assert.equal(afterPaidCheck[1].status, 'paid');
+});
+

@@ -89,7 +89,9 @@ export function orderRevenue(order = {}, fallbackTaxRatePercent = 0) {
   );
   const rate = Number(order.tax_rate_percent ?? fallbackTaxRatePercent) || 0;
 
-  if (collected > 0) {
+  const isUnsettledStatus = order.status === 'pending' || order.status === 'done';
+
+  if (!isUnsettledStatus && collected > 0) {
     const stored = Number(order.grand_total) || 0;
     const gross = stored > 0 ? stored : collected;
     const net = rate > 0 ? round2(gross / (1 + rate / 100)) : gross;
