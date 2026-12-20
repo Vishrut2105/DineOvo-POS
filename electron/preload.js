@@ -7,6 +7,7 @@ contextBridge.exposeInMainWorld('LOCAL_API_KEY', ipcRenderer.sendSync('get-api-k
 contextBridge.exposeInMainWorld('electronAPI', {
   printSilent: (htmlContent, options = {}) => ipcRenderer.invoke('print-silent', { htmlContent, ...options }),
   getPrinters: () => ipcRenderer.invoke('get-printers'),
+  writeLog: (level, scope, message, context) => ipcRenderer.send('write-log', { level, scope, message, context }),
   
   // Auto Updater
   //

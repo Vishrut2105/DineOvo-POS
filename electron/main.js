@@ -1,13 +1,18 @@
 import { app, BrowserWindow, dialog, ipcMain, shell, safeStorage } from 'electron';
 import path from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
-import { spawn } from 'child_process';
+import { spawn, execFile } from 'child_process';
 import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import pkg from 'electron-updater';
 const { autoUpdater } = pkg;
 import log from 'electron-log';
+
+// Configure persistent file logging with rotation and uncaught exception capture
+log.transports.file.level = 'info';
+log.transports.file.maxSize = 5 * 1024 * 1024;
+log.errorHandler.startCatching({ showDialog: false });
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -44,15 +49,15 @@ function startBackgroundProcesses() {
     });
 
     serverProcess.stdout.on('data', data => console.log(`[Server] ${data}`));
-    serverProcess.stderr.on('data', data => console.error(`[Server Error] ${data}`));
+    serverProcess.stderr.on('data', data => log.error(`[Server Error] ${String(data).trim()}`));
 
     serverProcess.on('error', (err) => {
-      console.error('Failed to start local server:', err);
+      log.error('Failed to start local server:', err);
     });
 
     serverProcess.on('exit', (code) => {
       if (!isQuitting) {
-        console.log(`Local server exited with code ${code}. Restarting in 3 seconds...`);
+        log.warn(`Local server exited with code ${code}. Restarting in 3 seconds...`);
         setTimeout(spawnServer, 3000);
       }
     });
@@ -66,15 +71,15 @@ function startBackgroundProcesses() {
     });
 
     syncProcess.stdout.on('data', data => console.log(`[Sync] ${data}`));
-    syncProcess.stderr.on('data', data => console.error(`[Sync Error] ${data}`));
+    syncProcess.stderr.on('data', data => log.error(`[Sync Error] ${String(data).trim()}`));
 
     syncProcess.on('error', (err) => {
-      console.error('Failed to start sync process:', err);
+      log.error('Failed to start sync process:', err);
     });
 
     syncProcess.on('exit', (code) => {
       if (!isQuitting) {
-        console.log(`Sync process exited with code ${code}. Restarting in 3 seconds...`);
+        log.warn(`Sync process exited with code ${code}. Restarting in 3 seconds...`);
         setTimeout(spawnSync, 3000);
       }
     });
@@ -312,6 +317,44 @@ app.whenReady().then(() => {
     return html;
   }
 
+  // Renderer -> Main persistent log bridge
+  ipcMain.on('write-log', (_event, payload) => {
+    const level = payload?.level === 'error' ? 'error' : payload?.level === 'warn' ? 'warn' : 'info';
+    const scope = payload?.scope || 'renderer';
+    const message = payload?.message || '';
+    const context = payload?.context;
+    const line = context ? `[${scope}] ${message} ${JSON.stringify(context)}` : `[${scope}] ${message}`;
+    log[level](line);
+  });
+
+  function getWindowsPrintDiagnostics(installedPrinters, requestedDevice, deviceNameToUse) {
+    const base = {
+      requestedDevice: requestedDevice || null,
+      resolvedDevice: deviceNameToUse || '(OS default)',
+      installedPrinters: (installedPrinters || []).map(p => p.name),
+    };
+    if (process.platform !== 'win32') return Promise.resolve(base);
+
+    return new Promise((resolve) => {
+      const ps = [
+        '$printers = @(Get-CimInstance Win32_Printer | Select-Object Name, Default, WorkOffline, PrinterStatus, PortName, DriverName);',
+        '$jobs = @(Get-CimInstance Win32_PrintJob | Select-Object JobId, Document, Name, JobStatus, Status);',
+        '@{ printers = $printers; jobs = $jobs } | ConvertTo-Json -Depth 3 -Compress'
+      ].join(' ');
+      execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 2500 }, (err, stdout) => {
+        if (err || !stdout) {
+          resolve({ ...base, win32QueryError: err?.message || 'empty' });
+          return;
+        }
+        try {
+          resolve({ ...base, windows: JSON.parse(stdout.trim()) });
+        } catch {
+          resolve({ ...base, win32Raw: stdout.trim().slice(0, 500) });
+        }
+      });
+    });
+  }
+
   ipcMain.handle('get-printers', async () => {
     try {
       if (!mainWindow || mainWindow.isDestroyed()) return [];
@@ -331,23 +374,99 @@ app.whenReady().then(() => {
       return { success: false, failureReason: 'Empty print content' };
     }
 
-    let printWindow = null;
-    let tempFilePath = null;
+    async function runPrintPass(htmlToPrint, deviceNameToUse) {
+      let printWindow = null;
+      let tempFilePath = null;
+      try {
+        tempFilePath = path.join(os.tmpdir(), `dineovo-print-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.html`);
+        fs.writeFileSync(tempFilePath, htmlToPrint, 'utf8');
+
+        printWindow = new BrowserWindow({
+          show: false,
+          webPreferences: { nodeIntegration: false, contextIsolation: true }
+        });
+
+        return await new Promise((resolve) => {
+          let settled = false;
+          const finish = (result) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(fallbackTimeout);
+            if (printWindow && !printWindow.isDestroyed()) {
+              printWindow.close();
+            }
+            resolve(result);
+          };
+
+          const fallbackTimeout = setTimeout(() => {
+            log.error('Print timeout reached (15s), forcing print window close');
+            finish({ success: false, failureReason: 'Print timed out — check Windows default printer or print queue.' });
+          }, 15000);
+
+          printWindow.webContents.once('did-fail-load', (_e, errorCode, errorDescription) => {
+            log.error('Print window failed to load:', errorCode, errorDescription);
+            finish({ success: false, failureReason: `Failed to render receipt (${errorDescription})` });
+          });
+
+          printWindow.webContents.once('did-finish-load', () => {
+            const primaryOptions = {
+              silent: true,
+              printBackground: false,
+              color: false,
+              margins: { marginType: 'none' },
+              ...(deviceNameToUse ? { deviceName: deviceNameToUse } : {})
+            };
+            printWindow.webContents.print(primaryOptions, (success, failureReason) => {
+              if (success || failureReason === 'Print job canceled') {
+                if (!success) log.warn('Print canceled by user/OS');
+                finish({ success: Boolean(success), failureReason: failureReason || null });
+                return;
+              }
+              // Retry once with minimal driver-safe options (some POS-58 drivers reject color:false or margins:none)
+              log.warn('Primary silent print failed, retrying without margin/color flags:', failureReason);
+              const fallbackOptions = {
+                silent: true,
+                ...(deviceNameToUse ? { deviceName: deviceNameToUse } : {})
+              };
+              printWindow.webContents.print(fallbackOptions, (retryOk, retryReason) => {
+                if (!retryOk) {
+                  log.error('Silent print failed after retry:', retryReason || failureReason, 'deviceName=', deviceNameToUse || '(OS default)');
+                } else {
+                  log.info('Silent print succeeded on minimal-options retry for', deviceNameToUse || '(OS default)');
+                }
+                finish({
+                  success: Boolean(retryOk),
+                  failureReason: retryOk ? null : (retryReason || failureReason || 'Driver rejected print job'),
+                  retriedMinimalOptions: true,
+                });
+              });
+            });
+          });
+
+          printWindow.loadFile(tempFilePath).catch((err) => {
+            log.error('Print loadFile failed:', err);
+            finish({ success: false, failureReason: err?.message || 'Failed to load print template' });
+          });
+        });
+      } catch (err) {
+        if (printWindow && !printWindow.isDestroyed()) printWindow.close();
+        throw err;
+      } finally {
+        if (tempFilePath) {
+          fs.unlink(tempFilePath, () => {});
+        }
+      }
+    }
 
     try {
       const preparedHtml = await preparePrintHtml(htmlContent);
-      tempFilePath = path.join(os.tmpdir(), `dineovo-print-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.html`);
-      fs.writeFileSync(tempFilePath, preparedHtml, 'utf8');
-
-      printWindow = new BrowserWindow({
-        show: false,
-        webPreferences: { nodeIntegration: false, contextIsolation: true }
-      });
 
       // Validate requested printer if configured so a stale/unplugged name falls back cleanly or errors clearly
+      const installed = mainWindow && !mainWindow.isDestroyed()
+        ? await mainWindow.webContents.getPrintersAsync().catch(() => [])
+        : [];
       let deviceNameToUse = '';
       if (requestedDevice) {
-        const installed = await printWindow.webContents.getPrintersAsync().catch(() => []);
         if (installed.some(p => p.name === requestedDevice)) {
           deviceNameToUse = requestedDevice;
         } else {
@@ -355,57 +474,29 @@ app.whenReady().then(() => {
         }
       }
 
-      return await new Promise((resolve) => {
-        let settled = false;
-        const finish = (result) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(fallbackTimeout);
-          if (printWindow && !printWindow.isDestroyed()) {
-            printWindow.close();
-          }
-          resolve(result);
+      let printResult = await runPrintPass(preparedHtml, deviceNameToUse);
+
+      // Some 58mm thermal GDI drivers reject rasterized/filtered logo bitmaps while printing pure text (KOT) fine.
+      if (!printResult.success && printResult.failureReason !== 'Print job canceled' && /<img\b/i.test(preparedHtml)) {
+        log.warn('Print failed with image present, retrying without receipt logo image...');
+        const textOnlyHtml = preparedHtml.replace(/<img\b[^>]*>/gi, '');
+        const imgFreeResult = await runPrintPass(textOnlyHtml, deviceNameToUse);
+        printResult = {
+          ...imgFreeResult,
+          retriedMinimalOptions: Boolean(printResult.retriedMinimalOptions || imgFreeResult.retriedMinimalOptions),
+          retriedWithoutImages: true,
         };
+      }
 
-        const fallbackTimeout = setTimeout(() => {
-          log.error('Print timeout reached (15s), forcing print window close');
-          finish({ success: false, failureReason: 'Print timed out — check Windows default printer or print queue.' });
-        }, 15000);
-
-        printWindow.webContents.once('did-fail-load', (_e, errorCode, errorDescription) => {
-          log.error('Print window failed to load:', errorCode, errorDescription);
-          finish({ success: false, failureReason: `Failed to render receipt (${errorDescription})` });
-        });
-
-        printWindow.webContents.once('did-finish-load', () => {
-          const printOptions = {
-            silent: true,
-            printBackground: false,
-            color: false,
-            margins: { marginType: 'none' },
-            ...(deviceNameToUse ? { deviceName: deviceNameToUse } : {})
-          };
-          printWindow.webContents.print(printOptions, (success, failureReason) => {
-            if (!success) {
-              log.error('Silent print failed:', failureReason, 'deviceName=', deviceNameToUse || '(OS default)');
-            }
-            finish({ success: Boolean(success), failureReason: failureReason || null });
-          });
-        });
-
-        printWindow.loadFile(tempFilePath).catch((err) => {
-          log.error('Print loadFile failed:', err);
-          finish({ success: false, failureReason: err?.message || 'Failed to load print template' });
-        });
-      });
+      if (!printResult.success) {
+        const diagnostics = await getWindowsPrintDiagnostics(installed, requestedDevice, deviceNameToUse);
+        log.error('[print-diagnostics]', JSON.stringify(diagnostics));
+        return { ...printResult, diagnostics };
+      }
+      return printResult;
     } catch (err) {
       log.error('Silent print exception:', err);
-      if (printWindow && !printWindow.isDestroyed()) printWindow.close();
       return { success: false, failureReason: err?.message || 'Unexpected print error' };
-    } finally {
-      if (tempFilePath) {
-        fs.unlink(tempFilePath, () => {});
-      }
     }
   });
 });

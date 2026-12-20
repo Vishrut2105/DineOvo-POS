@@ -6,6 +6,7 @@ import toast from 'react-hot-toast';
 import FloorPlanBuilder from '../components/FloorPlanBuilder';
 import { supabase } from '../lib/supabase';
 import { getDeviceId, MAX_SESSIONS } from '../lib/session';
+import { addBreadcrumb, logError } from '../lib/logger';
 
 // Each section's underlying tables, in an order that's safe to run standalone. Cross-section
 // foreign keys (salaries -> expenses, reservations -> tables, recipe_items -> menu/inventory)
@@ -80,6 +81,7 @@ export default function Settings({ tables, refreshTables, daysLeft = 30, expiryD
 
   const handlePrinterChange = (printerName) => {
     setSelectedPrinter(printerName);
+    addBreadcrumb('settings', 'Changed selected printer', { printerName: printerName || '(OS default)' });
     if (printerName) {
       localStorage.setItem('dineovo_printer_name', printerName);
     } else {
@@ -116,13 +118,26 @@ export default function Settings({ tables, refreshTables, daysLeft = 30, expiryD
           </body>
         </html>
       `;
+      addBreadcrumb('print', 'Sending test print', { deviceName: selectedPrinter || '(OS default)' });
       const result = await window.electronAPI.printSilent(testHtml, { deviceName: selectedPrinter });
       if (result && result.success === false) {
+        logError('print', `Test print failed: ${result.failureReason || 'Unknown driver error'}`, {
+          type: 'test',
+          deviceName: selectedPrinter || '(OS default)',
+          failureReason: result.failureReason,
+          retriedMinimalOptions: Boolean(result.retriedMinimalOptions),
+          diagnostics: result.diagnostics
+        });
         toast.error(`Test print failed: ${result.failureReason || 'Check printer connection'}`);
       } else {
         toast.success(`Test receipt sent to ${selectedPrinter || 'System Default Printer'}`);
       }
     } catch (err) {
+      logError('print', `Test print exception: ${err?.message || 'Unknown error'}`, {
+        type: 'test',
+        deviceName: selectedPrinter || '(OS default)',
+        err
+      });
       toast.error(`Test print error: ${err?.message || 'Unknown error'}`);
     } finally {
       setIsTestingPrint(false);

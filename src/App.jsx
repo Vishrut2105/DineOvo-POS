@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef, useMemo, Suspense, lazy } from 'react';
 import { supabase } from './lib/supabase';
 import { loadAppSettings } from './lib/appSettings';
+import { logWarn, logError, logInfo, addBreadcrumb } from './lib/logger';
 import { mergeLocalAndCloudOrders, patchOrderUpdate, patchOrderItem } from './lib/orderPatching';
 import { logSupabaseRead } from './lib/egressLogger';
 import {
@@ -529,6 +530,7 @@ function App() {
           console.log('[Realtime] orders_channel subscribed');
         } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
           console.warn(`[Realtime] orders_channel ${status}. Resyncing orders...`, err);
+          logWarn('realtime', `orders_channel ${status}`, { error: err });
           fetchOrders();
         }
       });
@@ -800,10 +802,13 @@ function App() {
     const removeError = window.electronAPI.onUpdateError((message) => {
       setIsUpdating(false);
       setUpdateProgress(0);
+      logError('updater', message || 'Auto-update error');
       toast.error('Update failed: ' + (message || 'Unknown error') + '. Please try again later.', { duration: 8000 });
     });
 
     // Start checking for updates now that listeners are registered
+    addBreadcrumb('app', 'Session active; checking for updates');
+    logInfo('app', 'POS session started', { printer: localStorage.getItem('dineovo_printer_name') || '(OS default)' }, { cloud: true, includeBreadcrumbs: false });
     window.electronAPI.checkForUpdates();
 
     return () => {

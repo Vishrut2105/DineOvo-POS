@@ -7,6 +7,7 @@ import Calendar from '../components/Calendar';
 import { getTaxRatePercent, readCache } from '../lib/appSettings';
 import { useGreeting } from '../lib/useGreeting';
 import { billRow } from '../lib/dayReport';
+import { addBreadcrumb, logError, logWarn } from '../lib/logger';
 import { Filter, CheckCircle, Clock, List, RefreshCw, X, Trash2, Plus, Check, Settings, Receipt, BarChart2, MessageCircle, Printer, Ban, Volume2, VolumeX, AlertTriangle, Star, GitMerge, Bell, Package, ChevronLeft, ChevronRight, Calendar as CalendarIcon } from 'lucide-react';
 import { format, subDays } from 'date-fns';
 import { toast } from 'react-hot-toast';
@@ -24,16 +25,37 @@ function escapeHtml(value) {
 
 // Print via Electron IPC with configured deviceName (fallback to Windows default) and surface
 // any failure to the user instead of failing silently.
-async function sendHtmlToPrinter(htmlContent) {
+async function sendHtmlToPrinter(htmlContent, meta = {}) {
   if (window.electronAPI?.printSilent) {
     const deviceName = localStorage.getItem('dineovo_printer_name') || '';
+    addBreadcrumb('print', 'Sending print job', { ...meta, deviceName: deviceName || '(OS default)' });
     try {
       const result = await window.electronAPI.printSilent(htmlContent, { deviceName });
       if (result && result.success === false) {
+        logError('print', `Print failed: ${result.failureReason || 'Unknown driver error'}`, {
+          ...meta,
+          deviceName: deviceName || '(OS default)',
+          failureReason: result.failureReason,
+          retriedMinimalOptions: Boolean(result.retriedMinimalOptions),
+          retriedWithoutImages: Boolean(result.retriedWithoutImages),
+          diagnostics: result.diagnostics,
+        });
         toast.error(`Print failed: ${result.failureReason || 'Check printer connection and Settings > Print & Receipts'}`);
+      } else if (result?.retriedMinimalOptions || result?.retriedWithoutImages) {
+        logWarn('print', 'Print succeeded on driver fallback', {
+          ...meta,
+          deviceName: deviceName || '(OS default)',
+          retriedMinimalOptions: Boolean(result.retriedMinimalOptions),
+          retriedWithoutImages: Boolean(result.retriedWithoutImages),
+        });
       }
       return;
     } catch (err) {
+      logError('print', `Print IPC exception: ${err?.message || 'Unable to reach printer'}`, {
+        ...meta,
+        deviceName: deviceName || '(OS default)',
+        err,
+      });
       toast.error(`Print error: ${err?.message || 'Unable to reach printer'}`);
       return;
     }
@@ -332,6 +354,10 @@ export default function Orders({ orders, requests = [], menuItems, inventory = [
     
     const targetOrder = ordersToMerge.find(o => o.id === primaryId) || ordersToMerge[0];
     const sourceOrders = ordersToMerge.filter(o => o.id !== targetOrder.id);
+    addBreadcrumb('order', 'Merging orders', {
+      targetOrderId: targetOrder?.id,
+      sourceOrderIds: sourceOrders.map(s => s.id),
+    });
     
     let hasError = false;
     
@@ -344,6 +370,11 @@ export default function Orders({ orders, requests = [], menuItems, inventory = [
       
       if (error) {
         console.error('Merge error for', source.id, error.message, error.details, error.hint);
+        logError('order', `Merge RPC failed: ${error.message || 'Database error'}`, {
+          targetOrderId: targetOrder.id,
+          sourceOrderId: source.id,
+          error,
+        });
         toast.error(`Merge failed: ${error.message || 'Database error'}`);
         hasError = true;
       } else {
@@ -364,6 +395,11 @@ export default function Orders({ orders, requests = [], menuItems, inventory = [
             });
           } catch (localError) {
             console.error('Local merge failed:', localError);
+            logWarn('order', 'Local SQLite merge failed', {
+              targetOrderId: targetOrder.id,
+              sourceOrderId: source.id,
+              error: localError,
+            });
           }
         }
       }
@@ -976,6 +1012,7 @@ const OrderCard = React.memo(function OrderCard({ order, index, menuItemsMap, re
   const handleMarkDone = async () => {
     if (isChangingStatus) return;
     setIsChangingStatus(true);
+    addBreadcrumb('order', 'Marking order done', { orderId: order.id, tableNo: order.table_no });
     const { error } = await supabase.from('orders').update({ status: 'done' }).eq('id', order.id);
     if (!error) {
       setStatusOverride({ from: order.status, to: 'done' });
@@ -983,6 +1020,11 @@ const OrderCard = React.memo(function OrderCard({ order, index, menuItemsMap, re
       refreshOrders();
       toast.success('Order marked as Done!');
     } else {
+      logError('order', `Mark done failed: ${error.message || 'Unknown error'}`, {
+        orderId: order.id,
+        tableNo: order.table_no,
+        error,
+      });
       toast.error('Failed to mark order as Done');
     }
     setIsChangingStatus(false);
@@ -991,6 +1033,7 @@ const OrderCard = React.memo(function OrderCard({ order, index, menuItemsMap, re
   const handleReopen = async () => {
     if (isChangingStatus) return;
     setIsChangingStatus(true);
+    addBreadcrumb('order', 'Reopening order', { orderId: order.id, tableNo: order.table_no, fromStatus: order.status });
     const reopenPayload = order.status === 'paid'
       ? {
           status: 'pending',
@@ -1016,6 +1059,11 @@ const OrderCard = React.memo(function OrderCard({ order, index, menuItemsMap, re
       refreshOrders();
       toast.success('Order reopened');
     } else {
+      logError('order', `Reopen failed: ${error.message || 'Unknown error'}`, {
+        orderId: order.id,
+        tableNo: order.table_no,
+        error,
+      });
       toast.error('Failed to reopen order');
     }
     setIsChangingStatus(false);
@@ -1028,6 +1076,12 @@ const OrderCard = React.memo(function OrderCard({ order, index, menuItemsMap, re
   const handleMarkPaid = async (payment) => {
     if (isMarkingPaid) return;
     setIsMarkingPaid(true);
+    addBreadcrumb('order', 'Marking order paid', {
+      orderId: order.id,
+      tableNo: order.table_no,
+      paymentMethod: payment.summary,
+      grandTotal: payment.totals?.grandTotal ?? null,
+    });
     try {
       // The full breakdown is persisted alongside the payment split so a reprint shows the
       // same figures the customer actually paid, and so reports can separate tax collected
@@ -1052,6 +1106,11 @@ const OrderCard = React.memo(function OrderCard({ order, index, menuItemsMap, re
         }).eq('id', order.id)
       );
       if (error) {
+        logError('order', `Mark paid failed: ${error.message}`, {
+          orderId: order.id,
+          tableNo: order.table_no,
+          error,
+        });
         toast.error('Failed to mark order as Paid: ' + error.message);
         return;
       }
@@ -1086,6 +1145,11 @@ const OrderCard = React.memo(function OrderCard({ order, index, menuItemsMap, re
       setIsBillModalOpen(false);
       toast.success('Order marked as Paid! Points awarded.');
     } catch (err) {
+      logError('order', `Mark paid exception: ${err?.message || 'Unknown error'}`, {
+        orderId: order.id,
+        tableNo: order.table_no,
+        err,
+      });
       toast.error(err.message || 'Something went wrong marking the order paid — please try again.');
     } finally {
       setIsMarkingPaid(false);
@@ -1226,7 +1290,12 @@ const OrderCard = React.memo(function OrderCard({ order, index, menuItemsMap, re
       </html>
     `;
     
-    await sendHtmlToPrinter(htmlContent);
+    await sendHtmlToPrinter(htmlContent, {
+      type: 'KOT',
+      orderId: order.id,
+      tableNo: order.table_no,
+      batchFilter,
+    });
   };
 
   // Cap animation delay at 10 items to prevent UI jank with large lists
@@ -1823,6 +1892,12 @@ export function OrderModal({ order, menuItems, tables = [], onClose, onSave }) {
         if (deleteError) throw deleteError;
       }
     } catch (err) {
+      logError('order', `Order save DB error: ${err?.message || 'Unknown error'}`, {
+        isEdit,
+        orderId: currentOrderId || null,
+        tableNo,
+        err,
+      });
       toast.error("Database error: " + err.message);
       setIsSaving(false);
       return;
@@ -1869,11 +1944,25 @@ export function OrderModal({ order, menuItems, tables = [], onClose, onSave }) {
       
       const { error: itemsError } = await supabase.from('order_items').insert(itemsToInsert);
       if (itemsError) {
+        logError('order', `Order items insert failed: ${itemsError.message}`, {
+          isEdit,
+          orderId: currentOrderId,
+          tableNo,
+          itemCount: itemsToInsert.length,
+          error: itemsError,
+        });
         toast.error('Failed to save order items: ' + itemsError.message);
         setIsSaving(false);
         return;
       }
     }
+
+    addBreadcrumb('order', isEdit ? 'Order updated' : 'Order created', {
+      orderId: currentOrderId,
+      tableNo,
+      itemCount: orderItems.length,
+      merged: Boolean(typeof newOrderObj !== 'undefined' && newOrderObj && newOrderObj.status === 'merged'),
+    });
 
     if (typeof newOrderObj !== 'undefined' && newOrderObj && newOrderObj.status === 'merged') {
       toast.success('Order merged with previous active order!');
@@ -2376,7 +2465,12 @@ export function BillModal({ order, menuItems, onClose, onMarkPaid, isMarkingPaid
       </html>
     `;
 
-    await sendHtmlToPrinter(htmlContent);
+    await sendHtmlToPrinter(htmlContent, {
+      type: 'Bill',
+      orderId: order.id,
+      tableNo: order.table_no,
+      grandTotal,
+    });
   };
 
   const handleClose = (e) => {

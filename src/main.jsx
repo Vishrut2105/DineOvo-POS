@@ -2,6 +2,9 @@ import React, { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import './index.css'
 import App from './App.jsx'
+import { initGlobalErrorLogging, logError } from './lib/logger'
+
+initGlobalErrorLogging();
 
 class ErrorBoundary extends React.Component {
   constructor(props) {
@@ -13,6 +16,10 @@ class ErrorBoundary extends React.Component {
   }
   componentDidCatch(error, info) {
     this.setState({ info });
+    logError('crash', error?.message || 'React ErrorBoundary crash', {
+      error,
+      componentStack: info?.componentStack,
+    });
   }
   render() {
     if (this.state.hasError) {
