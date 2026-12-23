@@ -2365,7 +2365,8 @@ export function BillModal({ order, menuItems, onClose, onMarkPaid, isMarkingPaid
     const savedSettings = readCache();
     const settings = { ...defaultSettings, ...savedSettings };
     
-    const logoSrc = settings.print_logo_url || 'logo.png';
+    const showBillLogo = localStorage.getItem('dineovo_print_bill_logo') !== 'false';
+    const logoSrc = showBillLogo ? (settings.print_logo_url || 'logo.png') : '';
 
     const htmlContent = `
       <html>
@@ -2391,7 +2392,7 @@ export function BillModal({ order, menuItems, onClose, onMarkPaid, isMarkingPaid
         <body>
           <div class="bill-container">
             <div class="center" style="margin-bottom: 5px;">
-              ${logoSrc ? `<img src="${logoSrc}" style="max-width: 150px; filter: grayscale(100%); margin-bottom: 4px;" onerror="this.style.display='none'" />` : ''}
+              ${logoSrc ? `<img src="${logoSrc}" style="max-width: 150px; margin-bottom: 4px;" onerror="this.style.display='none'" />` : ''}
               ${logoSrc ? '<br/>' : ''}
               <b style="font-size: 13px;">${escapeHtml(settings.print_business_name)}</b><br/>
               <span style="font-size: 11px;">${escapeHtml(settings.print_group_name)}</span>

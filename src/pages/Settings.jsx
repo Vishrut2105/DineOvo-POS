@@ -62,6 +62,7 @@ export default function Settings({ tables, refreshTables, daysLeft = 30, expiryD
   // Per-terminal thermal printer pinning (stored locally so terminal A never overwrites terminal B)
   const [installedPrinters, setInstalledPrinters] = useState([]);
   const [selectedPrinter, setSelectedPrinter] = useState(() => localStorage.getItem('dineovo_printer_name') || '');
+  const [showBillLogo, setShowBillLogo] = useState(() => localStorage.getItem('dineovo_print_bill_logo') !== 'false');
   const [isTestingPrint, setIsTestingPrint] = useState(false);
 
   const loadPrinters = async () => {
@@ -87,6 +88,12 @@ export default function Settings({ tables, refreshTables, daysLeft = 30, expiryD
     } else {
       localStorage.removeItem('dineovo_printer_name');
     }
+  };
+
+  const handleBillLogoToggle = (enabled) => {
+    setShowBillLogo(enabled);
+    localStorage.setItem('dineovo_print_bill_logo', String(enabled));
+    addBreadcrumb('settings', 'Toggled bill receipt logo', { enabled });
   };
 
   const handleTestPrint = async () => {
@@ -539,43 +546,60 @@ export default function Settings({ tables, refreshTables, daysLeft = 30, expiryD
                </div>
 
                {/* Thermal Printer Pinning (This Terminal) */}
-               <div className="bg-brand-bg/60 border border-brand-glass-border rounded-2xl p-4 flex flex-col md:flex-row md:items-end gap-4">
-                 <div className="flex-1">
-                   <label className="flex items-center gap-2 text-xs font-bold text-brand-text/60 uppercase tracking-widest mb-2">
-                     <Printer size={14} className="text-brand-primary" /> Thermal Printer (This Computer)
-                   </label>
-                   <select
-                     value={selectedPrinter}
-                     onChange={(e) => handlePrinterChange(e.target.value)}
-                     className="w-full bg-brand-card border border-brand-glass-border rounded-xl px-4 py-3 text-brand-text focus:outline-none focus:border-brand-primary/50 font-medium"
-                   >
-                     <option value="">System Default Printer (Windows Default)</option>
-                     {installedPrinters.map(p => (
-                       <option key={p.name} value={p.name}>{p.displayName || p.name}</option>
-                     ))}
-                   </select>
-                   <p className="text-[11px] text-brand-text/50 mt-1.5">
-                     Pin your 58mm thermal printer here so Windows switching default to PDF never breaks KOT or Bill printing.
-                   </p>
+               <div className="bg-brand-bg/60 border border-brand-glass-border rounded-2xl p-4 space-y-4">
+                 <div className="flex flex-col md:flex-row md:items-end gap-4">
+                   <div className="flex-1">
+                     <label className="flex items-center gap-2 text-xs font-bold text-brand-text/60 uppercase tracking-widest mb-2">
+                       <Printer size={14} className="text-brand-primary" /> Thermal Printer (This Computer)
+                     </label>
+                     <select
+                       value={selectedPrinter}
+                       onChange={(e) => handlePrinterChange(e.target.value)}
+                       className="w-full bg-brand-card border border-brand-glass-border rounded-xl px-4 py-3 text-brand-text focus:outline-none focus:border-brand-primary/50 font-medium"
+                     >
+                       <option value="">System Default Printer (Windows Default)</option>
+                       {installedPrinters.map(p => (
+                         <option key={p.name} value={p.name}>{p.displayName || p.name}</option>
+                       ))}
+                     </select>
+                     <p className="text-[11px] text-brand-text/50 mt-1.5">
+                       Pin your 58mm thermal printer here so Windows switching default to PDF never breaks KOT or Bill printing.
+                     </p>
+                   </div>
+                   <div className="flex gap-2 shrink-0">
+                     <button
+                       type="button"
+                       onClick={loadPrinters}
+                       className="px-3.5 py-3 bg-brand-secondary/40 hover:bg-brand-secondary border border-brand-glass-border rounded-xl font-bold text-xs text-brand-text flex items-center gap-1.5 transition-colors"
+                       title="Refresh printer list"
+                     >
+                       <RefreshCw size={14} /> Refresh
+                     </button>
+                     <button
+                       type="button"
+                       disabled={isTestingPrint}
+                       onClick={handleTestPrint}
+                       className="px-4 py-3 bg-brand-primary/15 hover:bg-brand-primary/25 border border-brand-primary/30 rounded-xl font-bold text-xs text-brand-primary flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                     >
+                       <Printer size={14} /> {isTestingPrint ? 'Printing...' : 'Test Print'}
+                     </button>
+                   </div>
                  </div>
-                 <div className="flex gap-2 shrink-0">
-                   <button
-                     type="button"
-                     onClick={loadPrinters}
-                     className="px-3.5 py-3 bg-brand-secondary/40 hover:bg-brand-secondary border border-brand-glass-border rounded-xl font-bold text-xs text-brand-text flex items-center gap-1.5 transition-colors"
-                     title="Refresh printer list"
-                   >
-                     <RefreshCw size={14} /> Refresh
-                   </button>
-                   <button
-                     type="button"
-                     disabled={isTestingPrint}
-                     onClick={handleTestPrint}
-                     className="px-4 py-3 bg-brand-primary/15 hover:bg-brand-primary/25 border border-brand-primary/30 rounded-xl font-bold text-xs text-brand-primary flex items-center gap-1.5 transition-colors disabled:opacity-50"
-                   >
-                     <Printer size={14} /> {isTestingPrint ? 'Printing...' : 'Test Print'}
-                   </button>
-                 </div>
+
+                 <label className="flex items-center justify-between gap-4 pt-3 border-t border-brand-glass-border/60 cursor-pointer">
+                   <div>
+                     <div className="text-xs font-bold text-brand-text">Print Logo Image on Customer Bill</div>
+                     <div className="text-[11px] text-brand-text/50">
+                       Turn off if customer bills stall on 58mm thermal drivers while KOT and Test Print succeed.
+                     </div>
+                   </div>
+                   <input
+                     type="checkbox"
+                     checked={showBillLogo}
+                     onChange={(e) => handleBillLogoToggle(e.target.checked)}
+                     className="w-4 h-4 accent-brand-primary rounded cursor-pointer shrink-0"
+                   />
+                 </label>
                </div>
                
                <div className="grid grid-cols-1 md:grid-cols-2 gap-6">

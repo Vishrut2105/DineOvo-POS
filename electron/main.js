@@ -9,15 +9,21 @@ import pkg from 'electron-updater';
 const { autoUpdater } = pkg;
 import log from 'electron-log';
 
-// Configure persistent file logging with rotation and uncaught exception capture
-log.transports.file.level = 'info';
-log.transports.file.maxSize = 5 * 1024 * 1024;
-log.errorHandler.startCatching({ showDialog: false });
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
 const isDev = process.env.NODE_ENV === 'development';
+
+const printWorkerArg = process.argv.find(arg => arg.startsWith('--print-worker='));
+const printWorkerJobPath = printWorkerArg ? printWorkerArg.slice('--print-worker='.length) : null;
+const isPrintWorker = Boolean(printWorkerJobPath);
+
+// Avoid caching a single persistent out-of-process Windows print backend handle across driver/port changes
+app.commandLine.appendSwitch('disable-features', 'EnableOopPrintDrivers');
+
+// Configure persistent file logging with rotation and uncaught exception capture (main process only)
+log.transports.file.level = isPrintWorker ? false : 'info';
+log.transports.file.maxSize = 5 * 1024 * 1024;
+if (!isPrintWorker) {
+  log.errorHandler.startCatching({ showDialog: false });
+}
 
 // Keeps `npm run electron:dev` from touching the same local SQLite order queue, saved
 // credentials, and device-id file as a real installed copy of this app on the same machine
@@ -25,7 +31,11 @@ const isDev = process.env.NODE_ENV === 'development';
 // folder and cross-contaminate each other's data. Must run before anything else calls
 // app.getPath('userData'): startBackgroundProcesses() below passes it to the spawned
 // server/sync processes, and createWindow() uses it for the credentials/device-id files.
-if (isDev) {
+if (isPrintWorker) {
+  const workerUserDataPath = path.join(os.tmpdir(), `dineovo-print-worker-${process.pid}`);
+  fs.mkdirSync(workerUserDataPath, { recursive: true });
+  app.setPath('userData', workerUserDataPath);
+} else if (isDev) {
   const devUserDataPath = path.join(app.getPath('userData'), '..', 'DineOvo POS (dev)');
   fs.mkdirSync(devUserDataPath, { recursive: true });
   app.setPath('userData', devUserDataPath);
@@ -139,7 +149,94 @@ function createWindow() {
   });
 }
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
+  if (isPrintWorker) {
+    // Isolated single-shot print worker: prints one job in a fresh Windows spooler/Chromium
+    // context and exits cleanly so the long-lived POS process never keeps a wedged print handle.
+    let workerResult = { success: false, failureReason: 'Print worker failed to initialize' };
+    let workerWindow = null;
+    try {
+      const job = JSON.parse(fs.readFileSync(printWorkerJobPath, 'utf8'));
+      const timeoutMs = Number(job.timeoutMs) || 15000;
+      const deviceNameToUse = job.deviceNameToUse || '';
+
+      workerWindow = new BrowserWindow({
+        show: false,
+        webPreferences: { nodeIntegration: false, contextIsolation: true }
+      });
+
+      workerResult = await new Promise((resolve) => {
+        let settled = false;
+        const finish = (res) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(fallbackTimeout);
+          resolve(res);
+        };
+
+        const fallbackTimeout = setTimeout(() => {
+          finish({
+            success: false,
+            timedOut: true,
+            failureReason: 'Print timed out — check Windows default printer or print queue.'
+          });
+        }, timeoutMs);
+
+        workerWindow.webContents.once('did-fail-load', (_e, _code, errorDescription) => {
+          finish({ success: false, failureReason: `Failed to render receipt (${errorDescription})` });
+        });
+
+        workerWindow.webContents.once('did-finish-load', () => {
+          const primaryOptions = {
+            silent: true,
+            printBackground: false,
+            color: false,
+            margins: { marginType: 'none' },
+            ...(deviceNameToUse ? { deviceName: deviceNameToUse } : {})
+          };
+          workerWindow.webContents.print(primaryOptions, (success, failureReason) => {
+            if (success || failureReason === 'Print job canceled') {
+              finish({ success: Boolean(success), failureReason: failureReason || null });
+              return;
+            }
+            const fallbackOptions = {
+              silent: true,
+              ...(deviceNameToUse ? { deviceName: deviceNameToUse } : {})
+            };
+            workerWindow.webContents.print(fallbackOptions, (retryOk, retryReason) => {
+              finish({
+                success: Boolean(retryOk),
+                failureReason: retryOk ? null : (retryReason || failureReason || 'Driver rejected print job'),
+                retriedMinimalOptions: true
+              });
+            });
+          });
+        });
+
+        workerWindow.loadFile(job.htmlPath).catch((err) => {
+          finish({ success: false, failureReason: err?.message || 'Failed to load print template' });
+        });
+      });
+    } catch (err) {
+      workerResult = { success: false, failureReason: err?.message || 'Print worker error' };
+    } finally {
+      try {
+        fs.writeFileSync(`${printWorkerJobPath}.result.json`, JSON.stringify(workerResult), 'utf8');
+      } catch { /* ignore */ }
+      // Give Chromium a brief beat to flush spooler teardown before closing the window and exiting
+      setTimeout(() => {
+        try {
+          if (workerWindow && !workerWindow.isDestroyed()) workerWindow.destroy();
+        } catch { /* ignore */ }
+        try {
+          fs.rmSync(app.getPath('userData'), { recursive: true, force: true });
+        } catch { /* ignore */ }
+        app.exit(0);
+      }, 250);
+    }
+    return;
+  }
+
   startBackgroundProcesses();
   createWindow();
 
@@ -341,9 +438,14 @@ app.whenReady().then(() => {
         '$jobs = @(Get-CimInstance Win32_PrintJob | Select-Object JobId, Document, Name, JobStatus, Status);',
         '@{ printers = $printers; jobs = $jobs } | ConvertTo-Json -Depth 3 -Compress'
       ].join(' ');
-      execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 2500 }, (err, stdout) => {
+      execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 6000 }, (err, stdout, stderr) => {
         if (err || !stdout) {
-          resolve({ ...base, win32QueryError: err?.message || 'empty' });
+          resolve({
+            ...base,
+            win32QueryError: err?.message || 'empty',
+            win32QueryKilled: Boolean(err?.killed),
+            ...(stderr ? { win32Stderr: String(stderr).trim().slice(0, 300) } : {})
+          });
           return;
         }
         try {
@@ -366,138 +468,164 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('print-silent', async (_event, payload) => {
-    const htmlContent = typeof payload === 'string' ? payload : payload?.htmlContent;
-    const requestedDevice = typeof payload === 'object' && payload?.deviceName ? String(payload.deviceName).trim() : '';
+  // Serialize print jobs so rapid KOT + Bill clicks never race each other on the USB printer
+  let printQueue = Promise.resolve();
 
-    if (!htmlContent) {
-      return { success: false, failureReason: 'Empty print content' };
-    }
+  function runPrintPassWorker(htmlToPrint, deviceNameToUse, timeoutMs = 15000) {
+    return new Promise((resolve) => {
+      const token = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+      const htmlPath = path.join(os.tmpdir(), `dineovo-print-${token}.html`);
+      const jobPath = path.join(os.tmpdir(), `dineovo-print-job-${token}.json`);
+      const resultPath = `${jobPath}.result.json`;
 
-    async function runPrintPass(htmlToPrint, deviceNameToUse) {
-      let printWindow = null;
-      let tempFilePath = null;
+      const cleanup = () => {
+        fs.unlink(htmlPath, () => {});
+        fs.unlink(jobPath, () => {});
+        fs.unlink(resultPath, () => {});
+      };
+
       try {
-        tempFilePath = path.join(os.tmpdir(), `dineovo-print-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.html`);
-        fs.writeFileSync(tempFilePath, htmlToPrint, 'utf8');
+        fs.writeFileSync(htmlPath, htmlToPrint, 'utf8');
+        fs.writeFileSync(jobPath, JSON.stringify({ htmlPath, deviceNameToUse, timeoutMs }), 'utf8');
+      } catch (err) {
+        cleanup();
+        resolve({ success: false, failureReason: err?.message || 'Failed to stage print job' });
+        return;
+      }
 
-        printWindow = new BrowserWindow({
-          show: false,
-          webPreferences: { nodeIntegration: false, contextIsolation: true }
+      const workerArgs = isDev
+        ? [app.getAppPath(), `--print-worker=${jobPath}`]
+        : [`--print-worker=${jobPath}`];
+      const workerEnv = { ...process.env };
+      delete workerEnv.ELECTRON_RUN_AS_NODE;
+
+      let settled = false;
+      let child = null;
+      const finish = (res) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(hardTimeout);
+        cleanup();
+        resolve(res);
+      };
+
+      const hardTimeout = setTimeout(() => {
+        log.error('Print worker timed out waiting for OS printer, terminating worker');
+        try {
+          if (child && !child.killed) child.kill();
+        } catch { /* ignore */ }
+        finish({
+          success: false,
+          timedOut: true,
+          failureReason: 'Print timed out — check Windows default printer or print queue.'
         });
+      }, timeoutMs + 5000);
 
-        return await new Promise((resolve) => {
-          let settled = false;
-          const finish = (result) => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(fallbackTimeout);
-            if (printWindow && !printWindow.isDestroyed()) {
-              printWindow.close();
-            }
-            resolve(result);
-          };
-
-          const fallbackTimeout = setTimeout(() => {
-            log.error('Print timeout reached (15s), forcing print window close');
-            finish({ success: false, failureReason: 'Print timed out — check Windows default printer or print queue.' });
-          }, 15000);
-
-          printWindow.webContents.once('did-fail-load', (_e, errorCode, errorDescription) => {
-            log.error('Print window failed to load:', errorCode, errorDescription);
-            finish({ success: false, failureReason: `Failed to render receipt (${errorDescription})` });
-          });
-
-          printWindow.webContents.once('did-finish-load', () => {
-            const primaryOptions = {
-              silent: true,
-              printBackground: false,
-              color: false,
-              margins: { marginType: 'none' },
-              ...(deviceNameToUse ? { deviceName: deviceNameToUse } : {})
-            };
-            printWindow.webContents.print(primaryOptions, (success, failureReason) => {
-              if (success || failureReason === 'Print job canceled') {
-                if (!success) log.warn('Print canceled by user/OS');
-                finish({ success: Boolean(success), failureReason: failureReason || null });
-                return;
-              }
-              // Retry once with minimal driver-safe options (some POS-58 drivers reject color:false or margins:none)
-              log.warn('Primary silent print failed, retrying without margin/color flags:', failureReason);
-              const fallbackOptions = {
-                silent: true,
-                ...(deviceNameToUse ? { deviceName: deviceNameToUse } : {})
-              };
-              printWindow.webContents.print(fallbackOptions, (retryOk, retryReason) => {
-                if (!retryOk) {
-                  log.error('Silent print failed after retry:', retryReason || failureReason, 'deviceName=', deviceNameToUse || '(OS default)');
-                } else {
-                  log.info('Silent print succeeded on minimal-options retry for', deviceNameToUse || '(OS default)');
-                }
-                finish({
-                  success: Boolean(retryOk),
-                  failureReason: retryOk ? null : (retryReason || failureReason || 'Driver rejected print job'),
-                  retriedMinimalOptions: true,
-                });
-              });
-            });
-          });
-
-          printWindow.loadFile(tempFilePath).catch((err) => {
-            log.error('Print loadFile failed:', err);
-            finish({ success: false, failureReason: err?.message || 'Failed to load print template' });
-          });
+      try {
+        child = spawn(process.execPath, workerArgs, {
+          env: workerEnv,
+          stdio: 'ignore',
+          windowsHide: true
         });
       } catch (err) {
-        if (printWindow && !printWindow.isDestroyed()) printWindow.close();
-        throw err;
-      } finally {
-        if (tempFilePath) {
-          fs.unlink(tempFilePath, () => {});
+        log.error('Failed to spawn print worker:', err);
+        finish({ success: false, failureReason: err?.message || 'Failed to start print worker' });
+        return;
+      }
+
+      child.on('error', (err) => {
+        log.error('Print worker process error:', err);
+        finish({ success: false, failureReason: err?.message || 'Print worker process error' });
+      });
+
+      child.on('exit', (code) => {
+        let parsed = null;
+        try {
+          if (fs.existsSync(resultPath)) {
+            parsed = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
+          }
+        } catch { /* ignore */ }
+
+        if (parsed) {
+          if (parsed.retriedMinimalOptions) {
+            if (parsed.success) {
+              log.info('Silent print succeeded on minimal-options retry for', deviceNameToUse || '(OS default)');
+            } else {
+              log.error('Silent print failed after minimal-options retry:', parsed.failureReason, 'deviceName=', deviceNameToUse || '(OS default)');
+            }
+          } else if (!parsed.success) {
+            log.error('Silent print failed:', parsed.failureReason, 'deviceName=', deviceNameToUse || '(OS default)');
+          }
+          finish(parsed);
+          return;
         }
+
+        log.error('Print worker exited without result, code=', code);
+        finish({ success: false, failureReason: `Print worker exited unexpectedly (code ${code ?? 'unknown'})` });
+      });
+    });
+  }
+
+  ipcMain.handle('print-silent', (_event, payload) => {
+    const task = async () => {
+      const htmlContent = typeof payload === 'string' ? payload : payload?.htmlContent;
+      const requestedDevice = typeof payload === 'object' && payload?.deviceName ? String(payload.deviceName).trim() : '';
+
+      if (!htmlContent) {
+        return { success: false, failureReason: 'Empty print content' };
       }
-    }
 
-    try {
-      const preparedHtml = await preparePrintHtml(htmlContent);
+      try {
+        const preparedHtml = await preparePrintHtml(htmlContent);
 
-      // Validate requested printer if configured so a stale/unplugged name falls back cleanly or errors clearly
-      const installed = mainWindow && !mainWindow.isDestroyed()
-        ? await mainWindow.webContents.getPrintersAsync().catch(() => [])
-        : [];
-      let deviceNameToUse = '';
-      if (requestedDevice) {
-        if (installed.some(p => p.name === requestedDevice)) {
-          deviceNameToUse = requestedDevice;
-        } else {
-          log.warn(`Configured printer "${requestedDevice}" not found; falling back to Windows default printer.`);
+        // Validate requested printer if configured so a stale/unplugged name falls back cleanly or errors clearly
+        const installed = mainWindow && !mainWindow.isDestroyed()
+          ? await mainWindow.webContents.getPrintersAsync().catch(() => [])
+          : [];
+        let deviceNameToUse = '';
+        if (requestedDevice) {
+          if (installed.some(p => p.name === requestedDevice)) {
+            deviceNameToUse = requestedDevice;
+          } else {
+            log.warn(`Configured printer "${requestedDevice}" not found; falling back to Windows default printer.`);
+          }
         }
-      }
 
-      let printResult = await runPrintPass(preparedHtml, deviceNameToUse);
+        let printResult = await runPrintPassWorker(preparedHtml, deviceNameToUse);
 
-      // Some 58mm thermal GDI drivers reject rasterized/filtered logo bitmaps while printing pure text (KOT) fine.
-      if (!printResult.success && printResult.failureReason !== 'Print job canceled' && /<img\b/i.test(preparedHtml)) {
-        log.warn('Print failed with image present, retrying without receipt logo image...');
-        const textOnlyHtml = preparedHtml.replace(/<img\b[^>]*>/gi, '');
-        const imgFreeResult = await runPrintPass(textOnlyHtml, deviceNameToUse);
-        printResult = {
-          ...imgFreeResult,
-          retriedMinimalOptions: Boolean(printResult.retriedMinimalOptions || imgFreeResult.retriedMinimalOptions),
-          retriedWithoutImages: true,
-        };
-      }
+        // Only retry without images if the driver actively rejected the job (not on a spooler timeout,
+        // so a stalled Windows queue doesn't wait another 15+ seconds).
+        if (
+          !printResult.success &&
+          !printResult.timedOut &&
+          printResult.failureReason !== 'Print job canceled' &&
+          /<img\b/i.test(preparedHtml)
+        ) {
+          log.warn('Print failed with image present, retrying without receipt logo image...');
+          const textOnlyHtml = preparedHtml.replace(/<img\b[^>]*>/gi, '');
+          const imgFreeResult = await runPrintPassWorker(textOnlyHtml, deviceNameToUse);
+          printResult = {
+            ...imgFreeResult,
+            retriedMinimalOptions: Boolean(printResult.retriedMinimalOptions || imgFreeResult.retriedMinimalOptions),
+            retriedWithoutImages: true,
+          };
+        }
 
-      if (!printResult.success) {
-        const diagnostics = await getWindowsPrintDiagnostics(installed, requestedDevice, deviceNameToUse);
-        log.error('[print-diagnostics]', JSON.stringify(diagnostics));
-        return { ...printResult, diagnostics };
+        if (!printResult.success) {
+          const diagnostics = await getWindowsPrintDiagnostics(installed, requestedDevice, deviceNameToUse);
+          log.error('[print-diagnostics]', JSON.stringify(diagnostics));
+          return { ...printResult, diagnostics };
+        }
+        return printResult;
+      } catch (err) {
+        log.error('Silent print exception:', err);
+        return { success: false, failureReason: err?.message || 'Unexpected print error' };
       }
-      return printResult;
-    } catch (err) {
-      log.error('Silent print exception:', err);
-      return { success: false, failureReason: err?.message || 'Unexpected print error' };
-    }
+    };
+
+    const queued = printQueue.then(task, task);
+    printQueue = queued.catch(() => {});
+    return queued;
   });
 });
 
