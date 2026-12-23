@@ -9,6 +9,9 @@ import pkg from 'electron-updater';
 const { autoUpdater } = pkg;
 import log from 'electron-log';
 
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
 const isDev = process.env.NODE_ENV === 'development';
 
 const printWorkerArg = process.argv.find(arg => arg.startsWith('--print-worker='));
